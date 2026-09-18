@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% set active = 'overview' %}
+{% block content %}
+
+<div class="page-heading"><div><div class="eyebrow">PROJECT OVERVIEW</div><h2>Security posture</h2><p>Theo dõi mức độ rủi ro và lịch sử quét của dự án.</p></div></div>
+
+<div class="stat-row">
+  <div class="stat crit"><div class="n">{{ severity_counts.get('critical', 0) }}</div><div class="l">Critical</div></div>
+  <div class="stat high"><div class="n">{{ severity_counts.get('high', 0) }}</div><div class="l">High</div></div>
+  <div class="stat med"><div class="n">{{ severity_counts.get('medium', 0) }}</div><div class="l">Medium</div></div>
+  <div class="stat low"><div class="n">{{ severity_counts.get('low', 0) }}</div><div class="l">Low</div></div>
+  <div class="stat fixed"><div class="n">{{ fixed_count }}</div><div class="l">Đã fix</div></div>
+</div>
+
+<div class="panel" style="padding:16px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px">
+  <div style="padding:13px;border:1px solid var(--border);border-radius:10px"><div class="eyebrow">CODE SCAN · SAST / SCA</div><h2 style="margin:5px 0;font-size:17px">{{ results_run.findings|length if results_run else 0 }} findings</h2><div class="sub">Run #{{ results_run.id if results_run else '-' }} · Bandit, Semgrep, OSV-Scanner</div><a class="filter-chip" style="display:inline-block;margin-top:11px" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Xem Code Scan</a></div>
+  <div style="padding:13px;border:1px solid rgba(154,140,255,.32);border-radius:10px;background:rgba(154,140,255,.05)"><div class="eyebrow" style="color:var(--ai)">DAST · OWASP ZAP</div><h2 style="margin:5px 0;font-size:17px">{{ dast_results_run.findings|length if dast_results_run else 0 }} findings</h2><div class="sub">Run #{{ dast_results_run.id if dast_results_run else '-' }} · {{ project.dast_profile|default('baseline')|capitalize }}</div><a class="filter-chip" style="display:inline-block;margin-top:11px" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">Xem DAST</a></div>
+</div>
+
+{% if latest_run and latest_run.status in ['queued', 'running'] %}
+<div class="panel scan-progress" style="padding:15px 16px;border-color:rgba(80,201,255,.35)">
+  <div style="display:flex;justify-content:space-between;gap:16px;align-items:center">
+    <div><div class="eyebrow" style="color:var(--cyan)">BACKGROUND SCAN</div><h2 style="margin:3px 0 0">{{ 'Đang chờ worker bắt đầu' if latest_run.status == 'queued' else 'Đang quét trong nền' }}</h2><div class="sub" style="margin-top:4px">Bạn có thể rời trang; tiến độ sẽ tự làm mới mỗi 5 giây.</div></div>
+    <span class="status-pill running">{{ latest_run.status }}</span>
+  </div>
+  {% if latest_run.tool_runs %}
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:13px">
+    {% for tool_run in latest_run.tool_runs %}<span class="tool-tag">{{ tool_run.tool }} · <b style="color:{% if tool_run.status == 'failed' %}var(--crit){% elif tool_run.status == 'completed' %}var(--fixed){% else %}var(--cyan){% endif %}">{{ tool_run.status }}</b></span>{% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% elif latest_run and latest_run.status == 'failed' %}
+<div class="flash-banner error">Lần quét gần nhất thất bại: {{ latest_run.error_message or 'Không có chi tiết lỗi.' }}</div>
+{% elif latest_run and latest_run.status == 'partial' %}
+<div class="flash-banner error">Lần quét gần nhất chỉ hoàn tất một phần: {{ latest_run.error_message or 'Một hoặc nhiều tool không chạy được.' }}</div>
+{% endif %}
+
+{% if current_role == 'owner' %}
+<div class="panel">
+  <div class="panel-head"><div><h2>DAST · OWASP ZAP</h2><div class="sub">Baseline an toàn hoặc Active Scan có kiểm soát cho target được cấp quyền.</div></div><span class="status-pill {% if project.dast_enabled %}fixed{% else %}new{% endif %}">{% if project.dast_enabled %}Enabled{% else %}Disabled{% endif %}</span></div>
+  <form method="POST" action="{{ url_for('configure_dast', project_id=project.id) }}" style="padding:16px;display:grid;grid-template-columns:minmax(210px,1fr) auto auto;gap:10px;align-items:center">
+    <input name="dast_target_url" type="url" placeholder="http://localhost:5000 hoặc https://your-app.onrender.com" value="{{ project.dast_target_url or '' }}" style="min-width:0" {% if project.dast_enabled %}required{% endif %}>
+    <select name="dast_profile" id="dast-profile" aria-label="DAST profile">
+      <option value="baseline" {% if project.dast_profile != 'active' %}selected{% endif %}>Baseline · Passive</option>
+      <option value="active" {% if project.dast_profile == 'active' %}selected{% endif %}>Active · Authorized</option>
+    </select>
+    <label style="font-size:12px;color:var(--text-dim);white-space:nowrap"><input type="checkbox" name="dast_enabled" value="1" {% if project.dast_enabled %}checked{% endif %}> Bật DAST</label>
+    <label style="font-size:12px;color:var(--text-dim);white-space:nowrap"><input type="checkbox" name="scan_consent" value="1"> Có quyền quét</label>
+    <label id="active-consent" style="display:none;grid-column:1/-1;font-size:12px;color:#ffbf73;padding:10px 12px;border:1px solid rgba(255,191,115,.3);background:rgba(255,191,115,.07);border-radius:8px"><input type="checkbox" name="active_scan_consent" value="1"> Tôi hiểu Active Scan sẽ gửi payload kiểm thử; chỉ chạy trên hệ thống tôi sở hữu hoặc được ủy quyền.</label>
+    <button class="scan-btn" style="justify-self:end">Lưu DAST</button>
+  </form>
+  {% if project.dast_enabled %}<div style="padding:0 16px 16px;color:var(--text-dim);font-size:12px">Target: <span class="mono">{{ project.dast_target_url }}</span> · Profile: <b style="color:{% if project.dast_profile == 'active' %}#ffbf73{% else %}var(--cyan){% endif %}">{{ project.dast_profile|capitalize }}</b> · Localhost sẽ tự chuyển cho Docker.</div>{% endif %}
+</div>
+{% if project.dast_enabled %}<form method="POST" action="{{ url_for('scan_dast_now', project_id=project.id) }}" style="padding:0 16px 16px"><button class="scan-btn" type="submit">Quét DAST riêng</button><span class="sub" style="margin-left:9px">Kết quả ZAP được lưu độc lập với SAST/SCA.</span></form>{% endif %}
+{% endif %}
+
+<div class="panel">
+  <div class="panel-head">
+    <h2>Lịch sử quét</h2>
+    <div style="display:flex;align-items:center;gap:12px">
+      <div class="sub">{{ runs|length }} lần quét gần nhất</div>
+      {% if current_role == 'owner' and runs %}
+      <form method="POST" action="{{ url_for('delete_scan_history', project_id=project.id) }}" onsubmit="return confirm('Xóa toàn bộ lịch sử quét và findings của project này? Thao tác này không thể hoàn tác.');">
+        <button type="submit" class="btn-danger">Xóa tất cả</button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+  <table>
+    <tr><th>Luồng quét</th><th>Commit</th><th>Trigger</th><th>Trạng thái</th><th>Thời gian (VN)</th><th>Số finding</th>{% if current_role == 'owner' %}<th></th>{% endif %}</tr>
+    {% for run in runs %}
+    <tr>
+      <td><span class="tool-tag">{% if run.scan_scope == 'dast' %}DAST · ZAP{% else %}Code · SAST/SCA{% endif %}</span></td>
+      <td class="mono filepath">{{ run.commit_hash or '-' }}</td>
+      <td>{{ run.trigger }}</td>
+      <td><span class="status-pill {% if run.status in ['queued', 'running'] %}running{% elif run.status == 'completed' %}fixed{% else %}new{% endif %}">{{ run.status }}</span></td>
+      <td class="mono filepath">{{ run.created_at|vn_time }}</td>
+      <td>{{ run.findings|length }}</td>
+      {% if current_role == 'owner' %}
+      <td style="width:1%;white-space:nowrap">
+        {% if run.status not in ['queued', 'running'] %}
+        <form method="POST" action="{{ url_for('delete_scan_run', project_id=project.id, run_id=run.id) }}" onsubmit="return confirm('Xóa lần quét này và các finding của nó?');">
+          <button type="submit" class="btn-danger">Xóa</button>
+        </form>
+        {% endif %}
+      </td>
+      {% endif %}
+    </tr>
+    {% else %}
+    <tr><td colspan="7" style="color:var(--text-dim);">Chưa có lần quét nào.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const dastProfile = document.getElementById('dast-profile');
+  const activeConsent = document.getElementById('active-consent');
+  if (dastProfile && activeConsent) {
+    const toggleActiveConsent = () => activeConsent.style.display = dastProfile.value === 'active' ? 'block' : 'none';
+    dastProfile.addEventListener('change', toggleActiveConsent);
+    toggleActiveConsent();
+  }
+  {% if latest_run and latest_run.status in ['queued', 'running'] %}
+  window.setTimeout(() => window.location.reload(), 5000);
+  {% endif %}
+</script>
+{% endblock %}

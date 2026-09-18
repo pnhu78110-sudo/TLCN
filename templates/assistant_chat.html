@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% set active = 'assistant' %}
+{% block content %}
+<div class="page-heading"><div><div class="eyebrow">GEMINI SECURITY ASSISTANT</div><h2>Hỏi AI về bảo mật project</h2><p>AI dùng metadata finding gần đây để hỗ trợ triage và remediation; không gửi toàn bộ repository.</p></div></div>
+
+<div class="panel" style="max-width:920px">
+  <div class="panel-head"><div><h2>Trợ lý AppSec</h2><div class="sub">Chỉ dùng cho phân tích phòng thủ. Không cung cấp hướng dẫn khai thác.</div></div><span class="tool-tag">{{ project.name }}</span></div>
+  <div id="chat-log" style="padding:16px;min-height:310px;max-height:520px;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
+    {% for message in messages %}
+    <div style="align-self:{% if message.role == 'user' %}flex-end{% else %}flex-start{% endif %};max-width:82%;padding:11px 13px;border:1px solid {% if message.role == 'user' %}rgba(80,201,255,.35){% else %}var(--border){% endif %};border-radius:11px;background:{% if message.role == 'user' %}rgba(80,201,255,.08){% else %}var(--panel-2){% endif %};white-space:pre-wrap;font-size:13px;line-height:1.55">{{ message.content }}</div>
+    {% else %}
+    <div id="empty-chat" style="color:var(--text-dim);font-size:13px">Ví dụ: “Finding High này ảnh hưởng gì?”, “Nên sửa dependency nào trước?”, hoặc “Hãy tạo checklist test lại sau khi fix.”</div>
+    {% endfor %}
+  </div>
+  <form id="chat-form" style="display:flex;gap:10px;padding:0 16px 16px">
+    <textarea id="chat-input" maxlength="1800" required placeholder="Nhập câu hỏi về finding hoặc project..." rows="2" style="flex:1;resize:vertical"></textarea>
+    <button id="chat-send" class="scan-btn" type="submit">Gửi</button>
+  </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const chatForm = document.getElementById('chat-form');
+  const chatInput = document.getElementById('chat-input');
+  const chatLog = document.getElementById('chat-log');
+  const chatSend = document.getElementById('chat-send');
+  const addBubble = (text, role) => {
+    const empty = document.getElementById('empty-chat'); if (empty) empty.remove();
+    const bubble = document.createElement('div');
+    const side = role === 'user' ? 'flex-end' : 'flex-start';
+    const border = role === 'user' ? 'rgba(80,201,255,.35)' : 'var(--border)';
+    const background = role === 'user' ? 'rgba(80,201,255,.08)' : 'var(--panel-2)';
+    bubble.style.cssText = 'align-self:' + side + ';max-width:82%;padding:11px 13px;border:1px solid ' + border + ';border-radius:11px;background:' + background + ';white-space:pre-wrap;font-size:13px;line-height:1.55';
+    bubble.textContent = text; chatLog.appendChild(bubble); chatLog.scrollTop = chatLog.scrollHeight;
+    return bubble;
+  };
+  chatForm.addEventListener('submit', async (event) => {
+    event.preventDefault(); const message = chatInput.value.trim(); if (!message) return;
+    addBubble(message, 'user'); chatInput.value = ''; chatSend.disabled = true; chatSend.textContent = 'Đang hỏi...';
+    const pending = addBubble('Gemini đang phân tích...', 'assistant');
+    try {
+      const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message})});
+      const data = await response.json(); pending.remove();
+      addBubble(data.answer || data.error || 'Không nhận được phản hồi từ AI.', 'assistant');
+    } catch (error) { pending.remove(); addBubble('Không kết nối được với trợ lý AI. Hãy thử lại.', 'assistant'); }
+    finally { chatSend.disabled = false; chatSend.textContent = 'Gửi'; chatInput.focus(); }
+  });
+</script>
+{% endblock %}

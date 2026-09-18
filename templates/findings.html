@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% set active = 'findings' %}
+{% block content %}
+
+<div class="page-heading"><div><div class="eyebrow">FINDING INBOX · {{ scope|upper }}</div><h2>{% if scope == 'dast' %}Lỗi DAST{% elif scope == 'all' %}Lỗi quét gần nhất{% else %}Lỗi mã nguồn & dependency{% endif %}</h2><p>Hai luồng Code Scan và DAST được theo dõi độc lập theo lần quét gần nhất.</p></div><div class="tool-tag">{{ findings|length }} findings</div></div>
+
+<div class="panel">
+  <div class="filters">
+    <a class="filter-chip {% if scope=='code' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Code Scan · SAST/SCA</a>
+    <a class="filter-chip {% if scope=='dast' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">DAST · ZAP</a>
+    <a class="filter-chip {% if scope=='all' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='all') }}">Lần quét gần nhất</a>
+  </div><div class="filters" style="padding-top:0">
+    <a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope) }}">Tất cả</a>
+    <a class="filter-chip {% if severity_filter=='critical' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='critical') }}">Critical</a>
+    <a class="filter-chip {% if severity_filter=='high' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='high') }}">High</a>
+    <a class="filter-chip {% if severity_filter=='medium' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='medium') }}">Medium</a>
+    <a class="filter-chip {% if severity_filter=='low' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='low') }}">Low</a>
+  </div>
+  <table>
+    <tr><th>Mức độ</th><th>Lỗi</th><th>Vị trí</th><th>Nguồn</th><th>Trạng thái</th></tr>
+    {% for f in findings %}
+    <tr class="finding-row" onclick="window.location.href='{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}'">
+      <td><span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span></td>
+      <td>{{ f.title }}</td>
+      <td class="mono filepath">{{ f.file_path or '-' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</td>
+      <td><span class="tool-tag">{{ f.tool }}</span></td>
+      <td><span class="status-pill {{ f.status }}">{{ f.status }}</span></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" style="color:var(--text-dim);">Không có finding nào khớp bộ lọc.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% endblock %}

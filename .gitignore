@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.env
+*.db
+demo_diff.db
+.pytest_cache/
+htmlcov/
+.venv/
+.gh_cli/
