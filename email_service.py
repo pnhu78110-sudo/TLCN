@@ -14,11 +14,11 @@ class EmailDeliveryError(RuntimeError):
 
 
 def send_verification_otp(recipient: str, code: str) -> None:
-    send_otp_email(recipient, code, "Mã xác nhận tài khoản SecPipe", "xác nhận tài khoản")
+    send_otp_email(recipient, code, "Mã xác nhận tài khoản SentriAI", "xác nhận tài khoản")
 
 
 def send_password_reset_otp(recipient: str, code: str) -> None:
-    send_otp_email(recipient, code, "Mã đặt lại mật khẩu SecPipe", "đặt lại mật khẩu")
+    send_otp_email(recipient, code, "Mã đặt lại mật khẩu SentriAI", "đặt lại mật khẩu")
 
 
 def send_otp_email(recipient: str, code: str, subject: str, purpose: str) -> None:
@@ -36,11 +36,16 @@ def send_otp_email(recipient: str, code: str, subject: str, purpose: str) -> Non
     message["From"] = sender
     message["To"] = recipient
     message.set_content(
-        f"Mã OTP SecPipe để {purpose} của bạn là: {code}\n\nMã có hiệu lực trong 10 phút. "
+        f"Mã OTP SentriAI để {purpose} của bạn là: {code}\n\nMã có hiệu lực trong 10 phút. "
         "Không chia sẻ mã này với bất kỳ ai."
     )
 
-    with smtplib.SMTP(host, port, timeout=15) as smtp:
-        smtp.starttls()
-        smtp.login(username, password)
-        smtp.send_message(message)
+    try:
+        with smtplib.SMTP(host, port, timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(username, password)
+            smtp.send_message(message)
+    except (OSError, smtplib.SMTPException) as error:
+        # Do not pass an SMTP server response to the browser: it can contain
+        # recipient/account details.  Routes catch this expected domain error.
+        raise EmailDeliveryError("Không thể gửi email qua SMTP. Kiểm tra mạng, Spam hoặc cấu hình Gmail.") from error

@@ -1,35 +1,6 @@
-{% extends "base.html" %}
-{% set active = 'findings' %}
-{% block content %}
-
-<div class="page-heading"><div><div class="eyebrow">FINDING INBOX · {{ scope|upper }}</div><h2>{% if scope == 'dast' %}Lỗi DAST{% elif scope == 'all' %}Lỗi quét gần nhất{% else %}Lỗi mã nguồn & dependency{% endif %}</h2><p>Hai luồng Code Scan và DAST được theo dõi độc lập theo lần quét gần nhất.</p></div><div class="tool-tag">{{ findings|length }} findings</div></div>
-
-<div class="panel">
-  <div class="filters">
-    <a class="filter-chip {% if scope=='code' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Code Scan · SAST/SCA</a>
-    <a class="filter-chip {% if scope=='dast' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">DAST · ZAP</a>
-    <a class="filter-chip {% if scope=='all' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='all') }}">Lần quét gần nhất</a>
-  </div><div class="filters" style="padding-top:0">
-    <a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope) }}">Tất cả</a>
-    <a class="filter-chip {% if severity_filter=='critical' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='critical') }}">Critical</a>
-    <a class="filter-chip {% if severity_filter=='high' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='high') }}">High</a>
-    <a class="filter-chip {% if severity_filter=='medium' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='medium') }}">Medium</a>
-    <a class="filter-chip {% if severity_filter=='low' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='low') }}">Low</a>
-  </div>
-  <table>
-    <tr><th>Mức độ</th><th>Lỗi</th><th>Vị trí</th><th>Nguồn</th><th>Trạng thái</th></tr>
-    {% for f in findings %}
-    <tr class="finding-row" onclick="window.location.href='{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}'">
-      <td><span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span></td>
-      <td>{{ f.title }}</td>
-      <td class="mono filepath">{{ f.file_path or '-' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</td>
-      <td><span class="tool-tag">{{ f.tool }}</span></td>
-      <td><span class="status-pill {{ f.status }}">{{ f.status }}</span></td>
-    </tr>
-    {% else %}
-    <tr><td colspan="5" style="color:var(--text-dim);">Không có finding nào khớp bộ lọc.</td></tr>
-    {% endfor %}
-  </table>
-</div>
-
+{% extends "base.html" %}{% set active = 'findings' %}{% block content %}
+<div class="sub" style="margin:8px 0"><a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='informational', run_id=selected_run_id) }}">Xem cảnh báo thông tin (Informational)</a> · Không phải mức Low hay kết luận có lỗ hổng.</div>
+<div class="sub" style="margin:8px 0"><a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='unknown', run_id=selected_run_id) }}">Xem finding chưa xác định mức độ</a> · Không đồng nghĩa mức thấp.</div>
+<div class="page-heading"><div><div class="eyebrow">FINDING INBOX · {{ scope|upper }}</div><h2>{% if scope == 'dast' %}Lỗ hổng DAST{% elif scope == 'all' %}Finding lần quét gần nhất{% else %}Lỗ hổng mã nguồn & dependency{% endif %}</h2><p>{% if selected_run_id %}Đang xem Run #{{ latest_run.id }}{% if latest_run.scan_scope == 'dast' %} · {{ latest_run.scan_profile|capitalize }}{% endif %}. {% endif %}Code Scan và DAST luôn được theo dõi độc lập theo từng lần quét.</p></div><div class="tool-tag">{{ findings|length }} findings</div></div>
+<div class="panel"><div class="filters"><a class="filter-chip {% if scope=='code' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Code Scan · SAST/SCA</a><a class="filter-chip {% if scope=='dast' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">DAST · ZAP</a><a class="filter-chip {% if scope=='all' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='all') }}">Tất cả scope</a>{% if selected_run_id %}<a class="filter-chip on" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id) }}">Run #{{ latest_run.id }}</a><a class="filter-chip" href="{{ url_for('findings_list', project_id=project.id, scope=scope) }}">Về lần mới nhất</a>{% endif %}</div><div class="filters" style="padding-top:0"><a class="filter-chip {% if change_filter=='new' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change='new') }}">Chỉ phát hiện thêm</a><a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change=change_filter) }}">Tất cả</a>{% for sev in ['critical','high','medium','low'] %}<a class="filter-chip {% if severity_filter==sev %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity=sev, run_id=selected_run_id, change=change_filter) }}">{{ sev|capitalize }}</a>{% endfor %}</div><table><tr><th>MỨC ĐỘ</th><th>FINDING</th><th>VỊ TRÍ</th><th>NGUỒN</th><th>PHÂN CÔNG</th><th>TRẠNG THÁI</th></tr>{% for f in findings %}<tr class="finding-row" onclick="window.location.href='{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}'"><td><span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span></td><td>{{ f.title }}{% if f.occurrence_state=='new' %}<span class="tool-tag" style="margin-left:5px;color:var(--blue)">Mới</span>{% endif %}{% if duplicate_profile_notes.get(f.id) %}<span class="tool-tag" style="margin-left:5px;color:var(--ai)">{{ duplicate_profile_notes.get(f.id) }}</span>{% endif %}</td><td class="mono filepath">{{ f.file_path or '-' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</td><td><span class="tool-tag">{{ f.tool }}</span></td><td>{{ f.assignee.name if f.assignee else 'Chưa giao' }}</td><td><span class="status-pill {{ f.status }}">{{ f.status }}</span></td></tr>{% else %}<tr><td colspan="6" class="filepath">Không có finding nào khớp bộ lọc.</td></tr>{% endfor %}</table></div>
 {% endblock %}

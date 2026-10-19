@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set active = 'assistant' %}
 {% block content %}
-<div class="page-heading"><div><div class="eyebrow">GEMINI SECURITY ASSISTANT</div><h2>Hỏi AI về bảo mật project</h2><p>AI dùng metadata finding gần đây để hỗ trợ triage và remediation; không gửi toàn bộ repository.</p></div></div>
+<div class="page-heading"><div><div class="eyebrow">GEMINI SECURITY ASSISTANT</div><h2>Hỏi AI về bảo mật project</h2><p>Chat dùng metadata finding gần đây để tham khảo triage/remediation, không gửi toàn bộ repository. Với kết luận có căn cứ, hãy dùng “Phân tích bằng Gemini” trong trang finding.</p></div></div>
 
 <div class="panel" style="max-width:920px">
   <div class="panel-head"><div><h2>Trợ lý AppSec</h2><div class="sub">Chỉ dùng cho phân tích phòng thủ. Không cung cấp hướng dẫn khai thác.</div></div><span class="tool-tag">{{ project.name }}</span></div>

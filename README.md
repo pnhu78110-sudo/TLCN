@@ -1,6 +1,6 @@
-# SecPipe
+# SentriAI
 
-SecPipe là dashboard DevSecOps cho nhóm phát triển: quét SAST (Bandit, Semgrep), SCA (OSV-Scanner), DAST Baseline (OWASP ZAP), theo dõi finding và gửi thông báo Telegram.
+SentriAI là trợ lý AI hỗ trợ nhóm phát triển quét SAST (Bandit, Semgrep), SCA (OSV-Scanner), DAST (OWASP ZAP), theo dõi finding và gợi ý hướng khắc phục lỗ hổng bảo mật.
 
 ## 1. Yêu cầu
 
@@ -47,7 +47,7 @@ Mở trình duyệt tại <http://127.0.0.1:5000>.
 
 ## 2.1 Trợ lý Gemini AI (tùy chọn)
 
-SecPipe có thể dùng Gemini để giải thích một finding hoặc trò chuyện về các finding gần đây của **một project**. AI chỉ nhận metadata, snippet được giới hạn độ dài và lịch sử chat ngắn; không gửi toàn bộ repository.
+SentriAI có thể dùng Gemini để giải thích một finding hoặc trò chuyện về các finding gần đây của **một project**. AI chỉ nhận metadata, snippet được giới hạn độ dài và lịch sử chat ngắn; không gửi toàn bộ repository.
 
 1. Tạo API key tại [Google AI Studio](https://aistudio.google.com/app/apikey).
 2. Mở file `.env` (tạo từ `.env.example` nếu chưa có) và điền:
@@ -68,7 +68,7 @@ Owner hoặc Member mở **Trợ lý AI** ở menu project để chat, hoặc v�
 
 ## 3. Tài khoản demo
 
-Khi `app.db` chưa tồn tại, SecPipe tự tạo dữ liệu demo.
+Khi `app.db` chưa tồn tại, SentriAI tự tạo dữ liệu demo.
 
 | Vai trò | Email | Mật khẩu |
 |---|---|---|
@@ -96,25 +96,7 @@ $env:SMTP_FROM = "your-email@gmail.com"
 
 Với Gmail, dùng **App Password**, không dùng mật khẩu Gmail thông thường. Nếu chưa cấu hình SMTP, dashboard vẫn chạy nhưng đăng ký mới không thể hoàn tất OTP.
 
-## 5. Telegram (tùy chọn)
-
-Telegram không ảnh hưởng dashboard hoặc scan; nó chỉ gửi thông báo kết quả scan.
-
-```powershell
-$env:TELEGRAM_BOT_TOKEN = "token-moi-tu-BotFather"
-$env:TELEGRAM_CHAT_ID = "chat-id-cua-ban"
-```
-
-Để lấy chat ID: mở bot, nhấn `/start`, sau đó chạy:
-
-```powershell
-Invoke-RestMethod "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/getUpdates" |
-  ConvertTo-Json -Depth 8
-```
-
-Lấy giá trị `message.chat.id`. Không đưa token bot vào source code, ảnh chụp màn hình hoặc commit.
-
-## 6. Quét SAST và SCA
+## 5. Quét SAST và SCA
 
 Project phải có `repo_url` GitHub hợp lệ. Với database demo mới, hãy đổi `repo_url` trong `seed_demo_data()` của `app.py` thành repository bạn sở hữu, sau đó xoá `app.db` để seed lại.
 
@@ -124,7 +106,7 @@ Từ dashboard, Owner hoặc Member bấm **Quét ngay**. Lần quét được �
 2. Chạy Bandit, Semgrep, OSV-Scanner.
 3. Lưu finding, code snippet, trạng thái từng tool và lịch sử scan.
 
-Nếu một tool lỗi/chưa cài, scan được đánh dấu `partial` hoặc `failed`; SecPipe không dùng scan lỗi để kết luận finding cũ đã được fix.
+Nếu một tool lỗi/chưa cài, scan được đánh dấu `partial` hoặc `failed`; SentriAI không dùng scan lỗi để kết luận finding cũ đã được fix.
 
 ## 7. DAST với OWASP ZAP
 
@@ -145,7 +127,7 @@ https://my-project.onrender.com
 
 ### Target localhost
 
-Nếu app target chạy trên máy Windows và ZAP chạy trong Docker, không dùng trực tiếp `127.0.0.1` bên trong container. SecPipe tự chuyển localhost sang `host.docker.internal`.
+Nếu app target chạy trên máy Windows và ZAP chạy trong Docker, không dùng trực tiếp `127.0.0.1` bên trong container. SentriAI tự chuyển localhost sang `host.docker.internal`.
 
 Chạy Flask target với host mở cho Docker:
 
@@ -160,7 +142,7 @@ Trong DAST Target URL, nhập ví dụ:
 http://localhost:5000
 ```
 
-SecPipe dùng **Baseline/passive scan** làm mặc định. Profile này phù hợp với Render/staging vì chỉ quan sát cấu hình và response.
+SentriAI dùng **Baseline/passive scan** làm mặc định. Profile này phù hợp với Render/staging vì chỉ quan sát cấu hình và response.
 
 ### Active Scan (chỉ target được ủy quyền)
 
@@ -180,12 +162,12 @@ Owner vào **Team & phân quyền**, nhập email của người đã đăng ký
 
 ## 9. Báo cáo và biểu đồ
 
-Mở **Báo cáo & biểu đồ** trong sidebar của một project để xem dữ liệu từ lần quét `completed` hoặc `partial` mới nhất:
+Mở **Báo cáo & biểu đồ** trong sidebar của một project để xem dữ liệu từ Code Scan mới nhất cùng với DAST mới nhất của từng profile (Baseline và Active nếu có):
 
 - Phân bố Critical/High/Medium/Low;
 - Trạng thái xử lý finding;
 - Finding theo Bandit, Semgrep, OSV-Scanner, ZAP;
-- Xu hướng tối đa 8 lần quét có kết quả.
+- Xu hướng tối đa 8 lần quét có kết quả; `ZAP-B` là Baseline, `ZAP-A` là Active.
 
 Nút **Tải báo cáo PDF** tạo file PDF tiếng Việt trực tiếp. Nút **Tải .md** xuất Markdown để chỉnh sửa thêm trong VS Code. PDF dùng font Unicode mặc định của Windows; nếu deploy máy khác, cấu hình đường dẫn font qua `SECPIPE_PDF_FONT_PATH`. Báo cáo không thay thế penetration test thủ công.
 
@@ -196,7 +178,6 @@ Nút **Tải báo cáo PDF** tạo file PDF tiếng Việt trực tiếp. Nút *
 | `Không clone được repo` | Kiểm tra repo URL, quyền truy cập, GitHub token/private repo. |
 | Scan `partial` | Xem log/ScanToolRun; cài tool còn thiếu hoặc kiểm tra Docker. |
 | ZAP không tạo JSON report | Mở Docker Desktop, kiểm tra target đang chạy và URL hợp lệ. |
-| Telegram `chat not found` | Nhấn `/start` với bot và lấy lại đúng chat ID. |
 | Không nhận OTP | Kiểm tra SMTP variables và App Password. |
 | Giao diện chưa đổi | Restart app và nhấn `Ctrl + F5` trong trình duyệt. |
 

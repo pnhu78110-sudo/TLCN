@@ -2,128 +2,69 @@
 <html lang="vi">
 <head>
 <meta charset="UTF-8">
-<title>{% block title %}secpipe{% endblock %}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{% block title %}SentriAI{% endblock %}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  :root{
-    --bg:#070B16; --panel:#10182B; --panel-2:#18233B; --border:rgba(163,185,225,.14);
-    --text:#F0F4FC; --text-dim:#9CAAC0;
-    --crit:#FF5D72; --high:#FF9E5C; --med:#F2C94C; --low:#8291A8; --fixed:#49E4A7;
-    --ai:#9A8CFF; --ai-bg:#1B1A3C; --cyan:#50C9FF;
-  }
-  *{box-sizing:border-box;}
-  body{margin:0;background:radial-gradient(ellipse at 88% -12%,#1E3C68 0,transparent 38%),radial-gradient(ellipse at 25% 112%,#182657 0,transparent 42%),var(--bg);color:var(--text);font-family:'Manrope',sans-serif;font-size:14px;}
-  .mono{font-family:'DM Mono',monospace;}
-  .app{display:grid;grid-template-columns:240px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);min-height:100vh;}
-  .sidebar{grid-row:1 / 3;background:rgba(8,13,26,.82);backdrop-filter:blur(22px);border-right:1px solid var(--border);padding:28px 17px;display:flex;flex-direction:column;gap:30px;min-height:100vh;}
-  .brand{display:flex;align-items:center;gap:10px;padding:0 8px;font-weight:800;font-size:19px;letter-spacing:-1px;}
-  .brand-mark{width:22px;height:22px;border-radius:8px;background:linear-gradient(135deg,var(--cyan),var(--ai) 50%,var(--fixed));box-shadow:0 0 28px rgba(80,201,255,.34);}
-  .project-switcher{padding:0 7px}.project-switcher label{display:block;color:var(--text-dim);font:9px 'DM Mono',monospace;letter-spacing:.1em;margin-bottom:7px}.project-switcher select{width:100%;background:var(--panel-2);border:1px solid var(--border);border-radius:7px;color:var(--text);padding:8px;font:12px 'Manrope',sans-serif;outline:none}
-  nav{display:flex;flex-direction:column;gap:2px;}
-  .nav-item{display:flex;align-items:center;gap:9px;padding:10px 11px;border-radius:9px;color:var(--text-dim);cursor:pointer;font-size:13px;font-weight:600;text-decoration:none;transition:.18s ease;}
-  .nav-item:before{content:'◦';color:#64748B;font-size:19px;line-height:0}.nav-item.active{background:linear-gradient(90deg,rgba(80,201,255,.16),rgba(154,140,255,.10));color:var(--text);box-shadow:inset 2px 0 var(--cyan);}.nav-item.active:before{content:'•';color:var(--cyan)}
-  .nav-item:hover:not(.active){background:rgba(255,255,255,.045);color:var(--text);}
-  .topbar{grid-column:2;grid-row:1;border-bottom:1px solid var(--border);padding:19px 38px;display:flex;justify-content:space-between;align-items:center;background:rgba(7,11,22,.48);backdrop-filter:blur(18px);}
-  .topbar h1{font-size:17px;margin:0;font-weight:800;letter-spacing:-.4px;}
-  .topbar .path{color:var(--text-dim);font-size:12.5px;margin-top:2px;}
-  .main{grid-column:2;grid-row:2;min-width:0;padding:38px;max-width:1540px;width:100%;}
-  .page-heading{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:28px;}.page-heading h2{margin:0;font-size:30px;letter-spacing:-1.4px;}.page-heading p{margin:7px 0 0;color:var(--text-dim);font-size:13px;}.eyebrow{font-family:'DM Mono',monospace;color:var(--cyan);font-size:10px;letter-spacing:.14em;}
-  .stat-row{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;background:transparent;border:0;border-radius:0;overflow:visible;margin-bottom:24px;}
-  .stat{position:relative;overflow:hidden;background:linear-gradient(145deg,rgba(25,37,63,.88),rgba(13,20,37,.92));border:1px solid var(--border);border-radius:14px;padding:19px;transition:transform .18s,border-color .18s;}.stat:hover{transform:translateY(-2px);border-color:rgba(80,201,255,.35)}.stat:after{content:'';position:absolute;width:80px;height:80px;border-radius:50%;right:-34px;top:-38px;background:currentColor;opacity:.07}
-  .stat .n{font-size:25px;font-weight:600;font-family:'DM Mono',monospace;}
-  .stat .l{color:var(--text-dim);font-size:12px;margin-top:2px;}
-  .stat.crit .n{color:var(--crit);} .stat.high .n{color:var(--high);}
-  .stat.med .n{color:var(--med);} .stat.low .n{color:var(--low);} .stat.fixed .n{color:var(--fixed);}
-  .panel{background:linear-gradient(145deg,rgba(21,32,55,.88),rgba(12,18,33,.94));border:1px solid var(--border);border-radius:14px;margin-bottom:20px;box-shadow:0 18px 48px rgba(0,0,0,.18);overflow:hidden;}
-  .panel-head{padding:13px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;}
-  .panel-head h2{font-size:13.5px;margin:0;font-weight:600;}
-  .panel-head .sub{font-size:12px;color:var(--text-dim);}
-  table{width:100%;border-collapse:collapse;}
-  th{text-align:left;font-size:10px;letter-spacing:.07em;color:var(--text-dim);font-weight:700;padding:12px 18px;border-bottom:1px solid var(--border);}
-  td{padding:14px 18px;border-bottom:1px solid rgba(163,185,225,.09);font-size:13px;vertical-align:middle;}
-  tr:last-child td{border-bottom:none;}
-  tr.finding-row{text-decoration:none;color:inherit;}
-  tr.finding-row:hover{background:rgba(80,201,255,.055);cursor:pointer;}
-  a.finding-row{display:table-row;}
-  .sev-pill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:3px 8px;border-radius:20px;font-weight:600;}
-  .sev-pill.critical{background:#3A1616;color:var(--crit);}
-  .sev-pill.high{background:#3A2416;color:var(--high);}
-  .sev-pill.medium{background:#332C12;color:var(--med);}
-  .sev-pill.low{background:#20242B;color:var(--low);}
-  .filepath{color:var(--text-dim);}
-  .filepath b{color:var(--text);font-weight:500;}
-  .tool-tag{font-size:10.5px;color:var(--text-dim);border:1px solid var(--border);border-radius:4px;padding:1px 6px;}
-  .status-pill{font-size:11.5px;padding:3px 8px;border-radius:20px;}
-  .status-pill.new{background:#20242B;color:var(--text-dim);}
-  .status-pill.in_progress{background:#132233;color:#58A6FF;}
-  .status-pill.running{background:rgba(80,201,255,.12);color:var(--cyan);border:1px solid rgba(80,201,255,.26);animation:pulse-status 1.5s ease-in-out infinite;}
-  .status-pill.fixed{background:#12241A;color:var(--fixed);}
-  .status-pill.ignored{background:#20242B;color:var(--text-dim);}
-  .filters{display:flex;gap:7px;padding:13px 16px;border-bottom:1px solid var(--border);}
-  .filter-chip{font-size:12px;padding:5px 11px;border-radius:6px;border:1px solid var(--border);color:var(--text-dim);cursor:pointer;text-decoration:none;}
-  .filter-chip.on{background:var(--panel-2);color:var(--text);border-color:#454E5C;}
-  .code-block{background:#0A0D12;border:1px solid var(--border);border-radius:6px;padding:12px 14px;font-size:12.5px;margin:10px 0;overflow-x:auto;}
-  .finding-location{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;padding:11px 12px;border:1px solid rgba(80,201,255,.22);border-radius:9px;background:rgba(80,201,255,.055)}.finding-location span{font:10px 'DM Mono',monospace;letter-spacing:.1em;color:var(--cyan)}.finding-location strong{color:var(--text);font-size:12px}.finding-location b{color:var(--crit)}
-  .ai-box{background:var(--ai-bg);border:1px solid #33294F;border-radius:6px;padding:14px;margin-top:6px;}
-  .ai-box .ai-label{display:flex;align-items:center;gap:6px;color:var(--ai);font-size:12px;font-weight:600;margin-bottom:8px;}
-  .ai-dot{width:6px;height:6px;border-radius:50%;background:var(--ai);}
-  .action-row{display:flex;gap:8px;margin-top:14px;}
-  .action-row button{flex:1;padding:8px;border-radius:6px;border:1px solid var(--border);background:var(--panel-2);color:var(--text);font-size:12.5px;cursor:pointer;}
-  .action-row button.primary{background:var(--fixed);border-color:var(--fixed);color:#06210E;font-weight:600;}
-  .action-row button.ignore{background:var(--panel-2);}
-  .scan-btn{background:linear-gradient(135deg,var(--cyan),#8DA4FF);color:#07101D;border:none;border-radius:9px;padding:10px 16px;font-size:12px;font-weight:800;cursor:pointer;box-shadow:0 10px 24px rgba(80,201,255,.2);transition:.18s}.scan-btn:hover{transform:translateY(-1px);box-shadow:0 14px 30px rgba(80,201,255,.3)}
-  .scan-btn:disabled{opacity:0.6;cursor:not-allowed;}
-  .btn-danger{border:1px solid rgba(255,110,126,.45);background:rgba(255,110,126,.09);color:#ff9cab;border-radius:7px;padding:7px 10px;font-size:12px;font-weight:700;cursor:pointer;transition:.18s}.btn-danger:hover{background:rgba(255,110,126,.18);border-color:rgba(255,110,126,.72)}
-  @keyframes pulse-status{50%{opacity:.55}}
-  .flash-banner{padding:11px 16px;border-radius:6px;font-size:13px;margin-bottom:16px;border:1px solid;}
-  .flash-banner.success{background:#12241A;color:var(--fixed);border-color:#1F4A2E;}
-  .flash-banner.error{background:#3A1616;color:var(--crit);border-color:#5C2323;}
-  @media(max-width:780px){.app{display:block}.sidebar{display:none}.topbar{padding:16px 20px}.main{padding:22px 18px}.stat-row{grid-template-columns:repeat(2,1fr)}.page-heading h2{font-size:22px}table{min-width:650px}.panel{overflow-x:auto}}
+  :root{--bg:#f4f7fb;--surface:#fff;--surface-soft:#f8faff;--line:#e5eaf2;--text:#172033;--muted:#748096;--blue:#1677e8;--blue-soft:#eaf4ff;--violet:#7657e8;--crit:#dc3b4d;--high:#e9781e;--med:#c99000;--low:#3480c8;--fixed:#14865c;--shadow:0 10px 35px rgba(31,56,93,.07);--ai:#7657e8;--cyan:#1677e8;--panel:#fff;--panel-2:#f7f9fd;--border:#e5eaf2;--text-dim:#748096}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font:14px Manrope,Arial,sans-serif}.mono{font-family:'DM Mono',monospace}
+  .app{display:grid;grid-template-columns:252px minmax(0,1fr);min-height:100vh}.sidebar{background:#fff;border-right:1px solid var(--line);padding:25px 16px 18px;display:flex;flex-direction:column;gap:28px}.brand{display:flex;align-items:center;gap:10px;padding:0 10px;color:var(--text);font-size:20px;font-weight:800;letter-spacing:-1px}.brand-mark{width:26px;height:29px;display:grid;place-items:center;background:linear-gradient(145deg,#1677e8,#7456de);clip-path:polygon(50% 0,92% 15%,86% 66%,50% 100%,14% 66%,8% 15%);filter:drop-shadow(0 5px 7px rgba(39,92,201,.24));position:relative}.brand-mark:after{content:'✓';color:#fff;font:800 15px Arial,sans-serif;line-height:1;transform:translateY(-1px)}
+  .project-switcher{margin:0 3px;padding:11px;border:1px solid var(--line);background:var(--surface-soft);border-radius:10px}.project-switcher label{display:block;margin-bottom:6px;color:var(--muted);font:10px 'DM Mono',monospace;letter-spacing:.08em}.project-switcher select{width:100%;appearance:none;border:0;background:transparent;color:var(--text);font:700 12px Manrope;outline:0;cursor:pointer}
+  nav{display:flex;flex-direction:column;gap:4px}.nav-label{margin:0 10px 6px;color:#9ba7ba;font:10px 'DM Mono',monospace;letter-spacing:.09em}.nav-item{display:flex;align-items:center;gap:10px;padding:10px 11px;border-radius:8px;color:#627088;text-decoration:none;font-size:12.5px;font-weight:700;transition:.16s}.nav-item:before{width:18px;text-align:center;color:#8c98ab;font-size:15px;content:'○'}.nav-item.active{background:var(--blue-soft);color:var(--blue)}.nav-item.active:before{content:'●';color:var(--blue)}.nav-item:hover:not(.active){background:#f5f7fb;color:var(--text)}
+  .workspace{min-width:0}.topbar{min-height:78px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.92);padding:14px 38px;display:flex;align-items:center;justify-content:space-between;gap:18px}.topbar h1{font-size:15px;margin:2px 0 0;letter-spacing:-.35px}.topbar .path{max-width:570px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px}.eyebrow{font:10px 'DM Mono',monospace;letter-spacing:.1em;color:var(--blue)}.main{padding:34px 38px 46px;max-width:1550px}.page-heading{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:25px}.page-heading h2{margin:4px 0 0;font-size:28px;letter-spacing:-1.2px}.page-heading p{margin:7px 0 0;color:var(--muted);font-size:13px}
+  .dashboard-intro{display:grid;grid-template-columns:minmax(300px,1.8fr) minmax(160px,.72fr) minmax(160px,.72fr);gap:14px;margin-bottom:14px}.welcome-card,.quick-card{min-height:145px;border:1px solid var(--line);border-radius:11px;background:var(--surface);box-shadow:var(--shadow)}.welcome-card{position:relative;overflow:hidden;padding:19px 22px;display:flex;justify-content:space-between}.welcome-card h3{font-size:19px;letter-spacing:-.65px;line-height:1.25;margin:8px 0 5px}.welcome-card p{max-width:540px;margin:0;color:var(--muted);font-size:11.5px;line-height:1.55}.shield-mark{display:grid;place-items:center;align-self:center;margin-right:10px;width:66px;height:66px;border-radius:22px;color:var(--blue);font-size:32px;font-weight:800;background:linear-gradient(135deg,#e2f3ff,#f1edff);transform:rotate(-8deg)}.quick-card{padding:19px 17px;display:flex;flex-direction:column}.quick-card span{color:#8995a8;font:10px 'DM Mono';letter-spacing:.07em}.quick-card strong{margin:11px 0 5px;font:600 25px 'DM Mono';color:var(--blue)}.quick-card small{margin-top:auto;color:var(--muted);font-size:10.5px;line-height:1.35}.stat-row{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-bottom:22px}.stat{position:relative;overflow:hidden;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:17px 18px;box-shadow:var(--shadow);transition:.16s}.stat:hover{transform:translateY(-2px);border-color:#cbdced}.stat:after{content:'';position:absolute;inset:auto -13px -15px auto;width:58px;height:58px;border-radius:50%;background:currentColor;opacity:.06}.stat .n{font:600 25px 'DM Mono',monospace}.stat .l{margin-top:3px;color:var(--muted);font-size:11px;font-weight:700}.stat.crit .n{color:var(--crit)}.stat.high .n{color:var(--high)}.stat.med .n{color:var(--med)}.stat.low .n{color:var(--low)}.stat.fixed .n{color:var(--fixed)}
+  .panel{overflow:hidden;margin-bottom:20px;background:var(--surface);border:1px solid var(--line);border-radius:11px;box-shadow:var(--shadow)}.panel-head{min-height:57px;padding:13px 17px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}.panel-head h2{margin:0;font-size:13px;font-weight:800}.panel-head .sub,.sub{color:var(--muted);font-size:11.5px}.panel input,.panel select,.panel textarea{border:1px solid #dbe3ef;background:#fff;border-radius:8px;color:var(--text);padding:9px 10px;font:12.5px Manrope;outline:0}.panel input:focus,.panel select:focus,.panel textarea:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(22,119,232,.1)}
+  table{width:100%;border-collapse:collapse}th{text-align:left;padding:11px 18px;border-bottom:1px solid var(--line);color:#8995a8;font-size:10px;letter-spacing:.07em}td{padding:14px 18px;border-bottom:1px solid #eef1f5;font-size:12.5px;vertical-align:middle}tr:last-child td{border-bottom:0}tr.finding-row:hover{background:#f7fbff;cursor:pointer}.filepath{color:var(--muted)}.filepath b{color:var(--text);font-weight:600}
+  .sev-pill,.status-pill,.tool-tag{display:inline-flex;align-items:center;font-size:10.5px;font-weight:700}.sev-pill{padding:4px 8px;border-radius:20px}.sev-pill.critical{background:#fff0f1;color:var(--crit)}.sev-pill.high{background:#fff5eb;color:var(--high)}.sev-pill.medium{background:#fff9e7;color:var(--med)}.sev-pill.low{background:#eef7ff;color:var(--low)}.tool-tag{padding:3px 7px;color:#61718a;background:#f6f8fb;border:1px solid #e7ebf1;border-radius:5px}.status-pill{padding:4px 8px;border-radius:20px}.status-pill.new,.status-pill.viewer{background:#f1f3f6;color:#6d7888}.status-pill.in_progress,.status-pill.member{background:#eaf4ff;color:var(--blue)}.status-pill.running{background:#eaf4ff;color:var(--blue);animation:pulse-status 1.5s infinite}.status-pill.fixed,.status-pill.owner{background:#e9f8f1;color:var(--fixed)}.status-pill.ignored{background:#f1f3f6;color:#6d7888}
+  .filters{display:flex;gap:7px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line)}.filter-chip{padding:6px 10px;border:1px solid #e0e6ef;border-radius:7px;color:#65748b;text-decoration:none;font-size:11.5px;font-weight:700;background:#fff}.filter-chip.on{border-color:#b9d8f8;background:var(--blue-soft);color:var(--blue)}.filter-chip:hover{border-color:#a9cdee}.scan-btn,.mini-btn{border:0;border-radius:8px;background:var(--blue);color:#fff;padding:10px 14px;font:800 12px Manrope;cursor:pointer;box-shadow:0 7px 15px rgba(22,119,232,.18);transition:.16s}.scan-btn:hover,.mini-btn:hover{background:#0767cd;transform:translateY(-1px)}.scan-btn:disabled{opacity:.6;cursor:not-allowed}.mini-btn{padding:7px 10px;font-size:11px}.btn-danger{border:1px solid #f0c2c8;background:#fff7f8;color:var(--crit);border-radius:7px;padding:7px 10px;font:700 11px Manrope;cursor:pointer}.notification-badge{margin-left:auto;min-width:19px;padding:2px 5px;border-radius:999px;background:var(--crit);color:#fff;text-align:center;font:700 10px 'DM Mono'}.flash-banner{padding:11px 14px;margin-bottom:17px;border:1px solid;border-radius:9px;font-size:12.5px}.flash-banner.success{border-color:#bfe9d6;background:#f0fcf6;color:#167953}.flash-banner.error{border-color:#f4c4ca;background:#fff5f6;color:#b82c3c}.code-block{padding:12px 14px;margin:10px 0;overflow-x:auto;border:1px solid #e1e7f0;border-radius:8px;background:#f7f9fc;font-size:12px}.finding-location{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:12px;padding:11px 12px;border:1px solid #cfe4fa;border-radius:8px;background:#f4faff}.finding-location span{font:10px 'DM Mono';letter-spacing:.1em;color:var(--blue)}.finding-location strong{font-size:12px}.finding-location b{color:var(--crit)}.ai-box{padding:14px;border:1px solid #ddd5fb;border-radius:9px;background:#f8f6ff}.ai-label{color:var(--violet);font-size:12px;font-weight:800;margin-bottom:8px}.ai-dot{display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:var(--violet)}.action-row{display:flex;gap:8px;margin-top:14px}.action-row button{flex:1;border:1px solid #dfe6ef;border-radius:7px;background:#fff;padding:8px;color:var(--text);font:700 11.5px Manrope;cursor:pointer}.action-row button.primary{background:#e9f8f1;border-color:#bfe9d6;color:#167953}.nav-user{margin-top:auto;padding:15px 10px 0;border-top:1px solid var(--line)}.nav-user strong{display:block;font-size:12px}.nav-user span{display:block;margin:2px 0 8px;color:var(--muted);font-size:11px}.logout-link{padding:0;border:0;background:transparent;color:var(--blue);font:700 11.5px Manrope;cursor:pointer}@keyframes pulse-status{50%{opacity:.55}}
+  @media(max-width:1050px){.dashboard-intro{grid-template-columns:1fr 1fr}.welcome-card{grid-column:1/-1}}@media(max-width:900px){.app{grid-template-columns:210px minmax(0,1fr)}.topbar,.main{padding-left:24px;padding-right:24px}.stat-row{grid-template-columns:repeat(3,1fr)}}@media(max-width:700px){.app{display:block}.sidebar{display:none}.topbar{padding:14px 18px}.topbar .path{display:none}.main{padding:22px 17px}.dashboard-intro{grid-template-columns:1fr}.welcome-card{grid-column:auto}.stat-row{grid-template-columns:repeat(2,1fr)}.page-heading h2{font-size:23px}.panel{overflow-x:auto}table{min-width:640px}}
+  body,button,input,select,textarea{font-family:'Be Vietnam Pro',Arial,sans-serif!important}.mono,.eyebrow,.nav-label,.project-switcher label,.quick-card span,.quick-card strong,.stat .n{font-family:'JetBrains Mono',monospace!important}
+  .stat.na .n{color:var(--muted);font-size:19px}.stat.na .l{font-size:9.5px}.ai-fab{position:fixed;z-index:50;right:25px;bottom:24px;width:54px;height:54px;display:grid;place-items:center;border:0;border-radius:18px;background:linear-gradient(135deg,var(--violet),#4d8ced);color:#fff;box-shadow:0 14px 30px rgba(78,91,204,.32);cursor:pointer;transition:.18s}.ai-fab svg{width:25px;height:25px;stroke:currentColor;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round}.ai-fab:hover{transform:translateY(-3px) scale(1.03)}.ai-fab[aria-expanded="true"]{transform:scale(.94);opacity:.8}.ai-widget{position:fixed;z-index:49;right:25px;bottom:91px;width:min(390px,calc(100vw - 32px));height:min(560px,calc(100vh - 125px));display:none;flex-direction:column;overflow:hidden;border:1px solid #d9d3fc;border-radius:16px;background:#fff;box-shadow:0 22px 55px rgba(34,45,86,.2)}.ai-widget.open{display:flex}.ai-widget-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 15px;background:linear-gradient(115deg,#f5f3ff,#f3f8ff);border-bottom:1px solid #e5e3fb}.ai-widget-head strong{font-size:13px}.ai-widget-head small{display:block;margin-top:2px;color:var(--muted);font-size:10.5px}.ai-widget-close{border:0;background:transparent;color:var(--muted);font-size:19px;cursor:pointer}.ai-widget-log{min-height:0;flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:9px;background:#fcfcff}.ai-message{max-width:86%;padding:10px 11px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);white-space:pre-wrap;font-size:12px;line-height:1.55}.ai-message.user{align-self:flex-end;border-color:#c9ddff;background:#eef6ff}.ai-message.assistant{align-self:flex-start}.ai-widget-empty{margin:auto 0;color:var(--muted);font-size:12px;line-height:1.55}.ai-widget-form{display:flex;gap:8px;padding:11px;border-top:1px solid var(--line);background:#fff}.ai-widget-form textarea{min-height:39px;max-height:92px;flex:1;resize:vertical;border:1px solid #dbe3ef;border-radius:9px;padding:9px;font:12px 'Be Vietnam Pro',Arial,sans-serif;outline:0}.ai-widget-form textarea:focus{border-color:var(--violet);box-shadow:0 0 0 3px rgba(118,87,232,.1)}.ai-widget-send{align-self:end;border:0;border-radius:9px;padding:9px 11px;background:var(--violet);color:#fff;font:700 11px 'Be Vietnam Pro',Arial,sans-serif;cursor:pointer}.ai-widget-send:disabled{opacity:.6;cursor:not-allowed}
 </style>
 </head>
 <body>
 <div class="app">
-  <div class="sidebar">
-    <div class="brand"><div class="brand-mark"></div>secpipe</div>
-    <div class="project-switcher"><label>PROJECT HIỆN TẠI</label><select onchange="if(this.value) window.location.href=this.value">{% for item in available_projects %}<option value="{{ url_for('overview', project_id=item.id) }}" {% if item.id == project.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></div>
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-mark"></div>SentriAI</div>
+    <div class="project-switcher"><label>DỰ ÁN HIỆN TẠI</label><select onchange="if(this.value) window.location.href=this.value">{% for item in available_projects %}<option value="{{ url_for('overview', project_id=item.id) }}" {% if item.id == project.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></div>
     <nav>
+      <div class="nav-label">KHÔNG GIAN LÀM VIỆC</div>
       <a class="nav-item {% if active=='overview' %}active{% endif %}" href="{{ url_for('overview', project_id=project.id) }}">Tổng quan</a>
-      <a class="nav-item {% if active=='findings' %}active{% endif %}" href="{{ url_for('findings_list', project_id=project.id) }}">Lỗi phát hiện</a>
+      <a class="nav-item {% if active=='findings' %}active{% endif %}" href="{{ url_for('findings_list', project_id=project.id) }}">Lỗ hổng phát hiện</a>
+      <a class="nav-item {% if active=='notifications' %}active{% endif %}" href="{{ url_for('project_notifications', project_id=project.id) }}">Thông báo{% if unread_notification_count %}<span class="notification-badge">{{ unread_notification_count }}</span>{% endif %}</a>
       <a class="nav-item {% if active=='reports' %}active{% endif %}" href="{{ url_for('project_reports', project_id=project.id) }}">Báo cáo & biểu đồ</a>
-      {% if current_role in ['owner', 'member'] %}<a class="nav-item {% if active=='assistant' %}active{% endif %}" href="{{ url_for('assistant_chat', project_id=project.id) }}">Trợ lý AI</a>{% endif %}
-      {% if current_role == 'owner' %}<a class="nav-item {% if active=='project_new' %}active{% endif %}" href="{{ url_for('create_project') }}">+ Tạo project</a>{% endif %}
-      {% if current_role == 'owner' %}<a class="nav-item {% if active=='team' %}active{% endif %}" href="{{ url_for('team_detail', team_id=project.team_id) }}">Team & phân quyền</a>{% endif %}
-      {% if current_role == 'owner' %}<a class="nav-item {% if active=='settings' %}active{% endif %}" href="{{ url_for('project_settings', project_id=project.id) }}">Cấu hình project</a>{% endif %}
+      {% if current_role == 'owner' %}<div class="nav-label" style="margin-top:16px">QUẢN TRỊ</div><a class="nav-item {% if active=='project_new' %}active{% endif %}" href="{{ url_for('create_project') }}">Tạo dự án</a><a class="nav-item {% if active=='team' %}active{% endif %}" href="{{ url_for('team_detail', team_id=project.team_id) }}">Team & phân quyền</a><a class="nav-item {% if active=='settings' %}active{% endif %}" href="{{ url_for('project_settings', project_id=project.id) }}">Cấu hình dự án</a>{% endif %}
     </nav>
-    <div style="margin-top:auto;padding-top:14px;border-top:1px solid var(--border);">
-      <div style="font-size:12.5px;">{{ current_user.name }}</div>
-      <div style="font-size:11px;color:var(--text-dim);text-transform:capitalize;">{{ current_role }}</div>
-      <a href="{{ url_for('logout') }}" style="font-size:11.5px;color:var(--text-dim);">Đăng xuất</a>
-    </div>
-  </div>
-  <div class="topbar">
-    <div>
-      <div class="eyebrow">SECURITY WORKSPACE</div>
-      <h1>{{ project.name }}</h1>
-      <div class="path mono">{{ project.repo_url }}</div>
-    </div>
-    <form method="POST" action="{{ url_for('scan_now', project_id=project.id) }}"
-          onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Đang quét...';">
-      {% if current_role in ['owner', 'member'] %}
-      <button type="submit" class="scan-btn">Quét ngay</button>
-      {% endif %}
-    </form>
-  </div>
-  <div class="main">
-    {% with messages = get_flashed_messages(with_categories=true) %}
-      {% for category, message in messages %}
-        <div class="flash-banner {{ category }}">{{ message }}</div>
-      {% endfor %}
-    {% endwith %}
-    {% block content %}{% endblock %}
+    <div class="nav-user"><strong>{{ current_user.name }}</strong><span>{{ current_role|capitalize }}</span><form method="POST" action="{{ url_for('logout') }}"><button type="submit" class="logout-link">Đăng xuất</button></form></div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar"><div><div class="eyebrow">SENTRIAI · SECURITY WORKSPACE</div><h1>{{ project.name }}</h1><div class="path mono">{{ project.repo_url }}</div></div>{% if current_role in ['owner', 'member'] %}<form method="POST" action="{{ url_for('scan_now', project_id=project.id) }}" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Đang quét...';"><button type="submit" class="scan-btn">Quét Code Scan</button></form>{% endif %}</header>
+    <main class="main">{% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="flash-banner {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}{% block content %}{% endblock %}</main>
   </div>
 </div>
+{% if current_role in ['owner', 'member'] %}
+<section id="ai-widget" class="ai-widget" aria-label="Trợ lý AI">
+  <div class="ai-widget-head"><div><strong>SentriAI Assistant</strong><small>Trao đổi tham khảo · Phân tích có evidence nằm trong từng finding</small></div><button id="ai-widget-close" class="ai-widget-close" type="button" aria-label="Đóng trợ lý AI">×</button></div>
+  <div id="ai-widget-log" class="ai-widget-log"><div class="ai-widget-empty">Hỏi về finding, mức độ ưu tiên, cách khắc phục hoặc checklist kiểm tra lại sau khi sửa.</div></div>
+  <form id="ai-widget-form" class="ai-widget-form"><textarea id="ai-widget-input" maxlength="1800" required rows="2" placeholder="Hỏi trợ lý AI..."></textarea><button id="ai-widget-send" class="ai-widget-send" type="submit">Gửi</button></form>
+</section>
+<button id="ai-fab" class="ai-fab" type="button" aria-label="Mở trợ lý AI" title="Trợ lý AI" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="14" rx="4"></rect><path d="M12 3v3M9 12h.01M15 12h.01M8.5 16c2.1 1.2 4.9 1.2 7 0"></path></svg></button>
+<script>
+(() => {
+  const fab = document.getElementById('ai-fab'), widget = document.getElementById('ai-widget');
+  const close = document.getElementById('ai-widget-close'), form = document.getElementById('ai-widget-form');
+  const input = document.getElementById('ai-widget-input'), log = document.getElementById('ai-widget-log');
+  const send = document.getElementById('ai-widget-send'); let historyLoaded = false;
+  const addMessage = (text, role) => { const empty = log.querySelector('.ai-widget-empty'); if (empty) empty.remove(); const item = document.createElement('div'); item.className = `ai-message ${role}`; item.textContent = text; log.appendChild(item); log.scrollTop = log.scrollHeight; return item; };
+  const loadHistory = async () => { if (historyLoaded) return; historyLoaded = true; try { const response = await fetch('{{ url_for("assistant_chat_history", project_id=project.id) }}'); const data = await response.json(); (data.messages || []).forEach(item => addMessage(item.content, item.role)); } catch (_) { addMessage('Không tải được lịch sử hội thoại. Bạn vẫn có thể gửi câu hỏi mới.', 'assistant'); } };
+  const open = () => { widget.classList.add('open'); fab.setAttribute('aria-expanded', 'true'); loadHistory(); input.focus(); };
+  const hide = () => { widget.classList.remove('open'); fab.setAttribute('aria-expanded', 'false'); };
+  fab.addEventListener('click', () => widget.classList.contains('open') ? hide() : open()); close.addEventListener('click', hide);
+  form.addEventListener('submit', async event => { event.preventDefault(); const message = input.value.trim(); if (!message) return; addMessage(message, 'user'); input.value = ''; send.disabled = true; send.textContent = '...'; const pending = addMessage('Gemini đang phân tích...', 'assistant'); try { const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message})}); const data = await response.json(); pending.remove(); addMessage(data.answer || data.error || 'Không nhận được phản hồi từ AI.', 'assistant'); } catch (_) { pending.remove(); addMessage('Không kết nối được với trợ lý AI. Hãy thử lại.', 'assistant'); } finally { send.disabled = false; send.textContent = 'Gửi'; input.focus(); } });
+})();
+</script>
+{% endif %}
 {% block scripts %}{% endblock %}
 </body>
 </html>

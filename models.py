@@ -123,9 +123,62 @@ class Project(Base):
     webhook_secret = Column(String(64), nullable=True)
 
     webhook_enabled = Column(Integer, default=0)  # 0/1, SQLite không có bool riêng
+    # Optional public HTTPS base URL used only to render the endpoint that
+    # GitHub calls. It may be a deployed domain or a temporary tunnel URL.
+    webhook_public_base_url = Column(String(500), nullable=True)
+    # Owner-controlled scope for large repositories. Values are relative paths,
+    # one per line or comma-separated; the pipeline validates them after clone.
+    code_scan_include_paths = Column(Text, nullable=False, default="")
+    code_scan_exclude_paths = Column(Text, nullable=False,
+                                     default="node_modules,dist,build,.git,coverage,.venv,venv")
     dast_target_url = Column(String(500), nullable=True)
+    # Explicitly authorized additional origin, never inferred from traffic.
+    dast_extra_origin = Column(String(500), nullable=True)
     dast_enabled = Column(Integer, nullable=False, default=0)
+    # Existing projects must explicitly reconfirm authorization after upgrade.
+    dast_authorized = Column(Integer, nullable=False, default=0)
     dast_profile = Column(String(20), nullable=False, default="baseline")
+    # web = crawler-based website scan; openapi = import an OpenAPI/Swagger
+    # definition so ZAP can test known API endpoints without crawling first.
+    dast_target_type = Column(String(20), nullable=False, default="web")
+    dast_api_definition_url = Column(String(500), nullable=True)
+    # Traditional spider is fastest for HTML; client spider uses a real browser
+    # and is better suited to JavaScript-heavy SPA applications.
+    dast_web_discovery = Column(String(20), nullable=False, default="traditional")
+    # Active Scan runtime/coverage trade-off selected by the project Owner.
+    # Baseline always remains a short passive scan.
+    dast_scan_preset = Column(String(20), nullable=False, default="balanced")
+    # SLA policy is intentionally project-scoped: different projects can have
+    # different risk tolerance without changing global application behaviour.
+    sla_critical_hours = Column(Integer, nullable=False, default=24)
+    sla_high_hours = Column(Integer, nullable=False, default=168)
+    sla_medium_hours = Column(Integer, nullable=False, default=720)
+    block_release_severity = Column(String(20), nullable=False, default="critical")
+    # Authenticated DAST is opt-in. Credentials are read from environment
+    # variables at scan time and never stored in this database.
+    dast_auth_enabled = Column(Integer, nullable=False, default=0)
+    # form = conventional HTML POST; api_jwt = JSON login returning a token.
+    dast_auth_mode = Column(String(20), nullable=False, default="form")
+    dast_auth_login_url = Column(String(500), nullable=True)
+    dast_auth_verify_url = Column(String(500), nullable=True)
+    dast_auth_username_env = Column(String(100), nullable=True)
+    dast_auth_password_env = Column(String(100), nullable=True)
+    # Test-account credentials entered by an Owner are encrypted at rest.
+    # Legacy *_env columns are retained only so old SQLite databases migrate.
+    dast_auth_username_enc = Column(Text, nullable=True)
+    dast_auth_password_enc = Column(Text, nullable=True)
+    # Conventional form-login field names.  They make authenticated ZAP scans
+    # explicit and avoid trying to infer credentials from a target application.
+    dast_auth_username_field = Column(String(100), nullable=True, default="email")
+    dast_auth_password_field = Column(String(100), nullable=True, default="password")
+    # Optional form parameter that carries an anti-CSRF token. Kept blank for
+    # form logins that do not use a token (for example, simple lab apps).
+    dast_auth_csrf_field = Column(String(100), nullable=True)
+    # Dot path in the JSON response, e.g. ``authentication.token`` for Juice
+    # Shop. Header settings are used only by api_jwt mode.
+    dast_auth_token_path = Column(String(200), nullable=True, default="token")
+    dast_auth_header_name = Column(String(100), nullable=True, default="Authorization")
+    dast_auth_header_prefix = Column(String(100), nullable=True, default="Bearer ")
     created_at = Column(DateTime, default=utcnow)
 
     team = relationship("Team", back_populates="projects")
@@ -148,16 +201,31 @@ class ScanRun(Base):
     # "push" | "manual" | "scheduled"
     trigger = Column(String(20), nullable=False, default="manual")
 
-    # 0 = chưa gửi Telegram cho lần quét này, 1 = đã gửi rồi -
-    # tránh gửi lặp lại mỗi lần người dùng load trang tổng quan
-    notified = Column(Integer, default=0)
-
     # queued | running | completed | partial | failed.  A partial/failed run
     # must never be used as the baseline for declaring older findings fixed.
     status = Column(String(20), nullable=False, default="queued")
     # code = SAST/SCA, dast = OWASP ZAP. Keeping scopes separate prevents a
     # DAST run from changing code-scan metrics or diff status.
     scan_scope = Column(String(20), nullable=False, default="code", index=True)
+    # code | baseline | active | legacy. DAST fingerprints are only comparable
+    # inside the same scan profile; Active and Baseline discover different URL
+    # sets and must never mark each other's findings fixed.
+    scan_profile = Column(String(20), nullable=False, default="code", index=True)
+    # Snapshot the DAST preset used by this run. It makes historical evidence
+    # reproducible when the project configuration changes later.
+    dast_scan_preset = Column(String(20), nullable=True)
+    dast_target_snapshot = Column(String(500), nullable=True)
+    # Immutable DAST input snapshot for a queued/history run.
+    dast_target_type = Column(String(20), nullable=True)
+    dast_api_definition_url = Column(String(500), nullable=True)
+    dast_web_discovery = Column(String(20), nullable=True)
+    # Optional, sanitized discovery evidence; NULL for older/unsupported runs.
+    dast_discovery_json = Column(Text, nullable=True)
+    dast_preflight_json = Column(Text, nullable=True)
+    # Immutable Code Scan scope snapshot for reproducible scan history.
+    code_scan_include_paths = Column(Text, nullable=True)
+    code_scan_exclude_paths = Column(Text, nullable=True)
+    code_coverage_json = Column(Text, nullable=True)
     started_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     error_message = Column(Text, nullable=True)
@@ -227,10 +295,20 @@ class Finding(Base):
     # dùng để logic diff nhận ra đây là cùng 1 lỗi qua nhiều lần quét
     fingerprint = Column(String(64), nullable=False, index=True)
 
+    # A finding record is an occurrence in one scan. These fields copy forward
+    # human workflow information when the same fingerprint reappears.
+    occurrence_state = Column(String(20), nullable=False, default="new")  # new | existing
+    assignee_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    due_at = Column(DateTime, nullable=True, index=True)
+
     created_at = Column(DateTime, default=utcnow)
 
     scan_run = relationship("ScanRun", back_populates="findings")
     status_log = relationship("FindingStatusLog", back_populates="finding", cascade="all, delete-orphan")
+    assignee = relationship("User", foreign_keys=[assignee_user_id])
+    comments = relationship("FindingComment", back_populates="finding", cascade="all, delete-orphan")
+    ai_feedback = relationship("AIFeedback", back_populates="finding", cascade="all, delete-orphan")
+    ai_explanation_versions = relationship("AIExplanationVersion", back_populates="finding", cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<Finding id={self.id} tool={self.tool} severity={self.severity} status={self.status}>"
@@ -257,6 +335,78 @@ class FindingStatusLog(Base):
 
     def __repr__(self):
         return f"<FindingStatusLog finding={self.finding_id} {self.old_status}->{self.new_status}>"
+
+
+class FindingComment(Base):
+    """Discussion attached to one scan finding; useful as triage evidence."""
+    __tablename__ = "finding_comments"
+
+    id = Column(Integer, primary_key=True)
+    finding_id = Column(Integer, ForeignKey("findings.id"), nullable=False, index=True)
+    author_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+    finding = relationship("Finding", back_populates="comments")
+    author = relationship("User")
+
+
+class AIFeedback(Base):
+    """One user rating per finding, used to evaluate AI remediation quality."""
+    __tablename__ = "ai_feedback"
+    __table_args__ = (UniqueConstraint("finding_id", "user_id", name="uq_ai_feedback_finding_user"),)
+
+    id = Column(Integer, primary_key=True)
+    finding_id = Column(Integer, ForeignKey("findings.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    rating = Column(String(20), nullable=False)  # helpful | not_helpful
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    finding = relationship("Finding", back_populates="ai_feedback")
+    user = relationship("User")
+
+
+class AIExplanationVersion(Base):
+    """Immutable Gemini answers so a re-analysis never destroys prior evidence."""
+    __tablename__ = "ai_explanation_versions"
+
+    id = Column(Integer, primary_key=True)
+    finding_id = Column(Integer, ForeignKey("findings.id"), nullable=False, index=True)
+    requested_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    model_name = Column(String(120), nullable=False, default="gemini")
+    prompt_version = Column(String(30), nullable=False, default="finding-v2")
+    response = Column(Text, nullable=False)
+    evidence_snapshot = Column(Text, nullable=True)
+    # Records the server-side citation gate at generation time. ``None`` is
+    # reserved for legacy answers created before evidence validation existed.
+    citation_checked = Column(Integer, nullable=True)
+    citation_verified = Column(Integer, nullable=True)
+    citation_ids = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+
+    finding = relationship("Finding", back_populates="ai_explanation_versions")
+    requested_by = relationship("User")
+
+
+class Notification(Base):
+    """An in-app notification for a user action that needs attention."""
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    finding_id = Column(Integer, ForeignKey("findings.id"), nullable=True, index=True)
+    kind = Column(String(40), nullable=False, default="finding_assigned")
+    message = Column(String(500), nullable=False)
+    is_read = Column(Integer, nullable=False, default=0, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    read_at = Column(DateTime, nullable=True)
+
+    user = relationship("User")
+    project = relationship("Project")
+    finding = relationship("Finding")
 
 
 class AIChatMessage(Base):

@@ -1,81 +1,102 @@
 {% extends "base.html" %}
 {% set active = 'findings' %}
 {% block content %}
-
-<div class="page-heading"><div><div class="eyebrow">SECURITY FINDING</div><h2>{{ finding.title }}</h2><p><span class="sev-pill {{ finding.severity }}">{{ finding.severity|capitalize }}</span> <span class="tool-tag">{{ finding.tool }}</span></p></div></div>
-
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;">
-
-  <div class="panel">
-    <div class="panel-head">
-      <h2>Vị trí lỗi</h2>
-      <div class="sub mono">{{ finding.file_path }}{% if finding.line_number %}:{{ finding.line_number }}{% endif %}</div>
-    </div>
-    <div style="padding:16px;font-size:13px;line-height:1.6;color:var(--text-dim);">
-      <div class="finding-location"><span>VỊ TRÍ PHÁT HIỆN</span><strong class="mono">{{ finding.file_path or 'Không xác định file' }}{% if finding.line_number %}<b>:{{ finding.line_number }}</b>{% endif %}</strong></div>
-      {% if finding.code_snippet %}
-      <div class="code-block mono">
-        {% for line in finding.code_snippet.split('\n') %}
-          {% set ln = line.split(None, 1)[0] if line.strip() else '' %}
-          <div{% if ln == finding.line_number|string %} style="color:var(--crit);"{% endif %}>{{ line }}</div>
-        {% endfor %}
-      </div>
-      {% endif %}
-
-      Phát hiện bởi <b style="color:var(--text)">{{ finding.tool }}</b>
-      {% if finding.rule_id %} · rule <span class="mono">{{ finding.rule_id }}</span>{% endif %}<br>
-      Trạng thái hiện tại: <span class="status-pill {{ finding.status }}">{{ finding.status }}</span>
-
-      <h3 style="color:var(--text);font-size:13px;margin-top:18px;">Lịch sử trạng thái</h3>
-      {% for log in logs %}
-      <div style="border-top:1px solid var(--border);padding:8px 0;font-size:12.5px;">
-        <span class="mono filepath">{{ log.changed_at|vn_time }}</span>
-        — {{ log.old_status or 'chưa có' }} → <b style="color:var(--text)">{{ log.new_status }}</b>
-        {% if log.note %}<br><span style="color:var(--text-dim);">{{ log.note }}</span>{% endif %}
-      </div>
-      {% else %}
-      <div style="color:var(--text-dim);font-size:12.5px;">Chưa có thay đổi trạng thái nào.</div>
-      {% endfor %}
-    </div>
+<div class="page-heading">
+  <div>
+    <div class="eyebrow">SECURITY FINDING · {{ finding.occurrence_state|upper }}</div>
+    <h2>{{ finding.title }}</h2>
+    <p><span class="sev-pill {{ finding.severity }}">{{ finding.severity|capitalize }}</span> <span class="tool-tag">{{ finding.tool }}</span>
+      {% if related_dast_profiles %}<span class="sub">Cũng xuất hiện ở DAST: {{ related_dast_profiles|join(', ') }}</span>{% endif %}</p>
   </div>
-
-  <div class="panel">
-    <div class="panel-head"><h2>Giải thích &amp; gợi ý fix</h2></div>
-    <div style="padding:16px;">
-      {% if finding.ai_explanation %}
-      <div class="ai-box">
-        <div class="ai-label"><span class="ai-dot"></span>AI giải thích</div>
-        <div style="white-space:pre-wrap;">{{ finding.ai_explanation }}</div>
-      </div>
-      {% else %}
-      <div style="color:var(--text-dim);font-size:13px;">Chưa có giải thích AI cho finding này.</div>
-      {% endif %}
-
-      {% if current_role in ['owner', 'member'] %}
-      <form method="POST" action="{{ url_for('generate_finding_explanation', project_id=project.id, finding_id=finding.id) }}" style="margin-top:12px">
-        <button type="submit" class="scan-btn">{% if finding.ai_explanation %}Phân tích lại bằng Gemini{% else %}Phân tích bằng Gemini{% endif %}</button>
-      </form>
-      {% endif %}
-
-      <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}">
-        {% if current_role == 'owner' %}
-        <div class="action-row">
-          <button type="submit" name="status" value="in_progress">Đang xử lý</button>
-          <button type="submit" name="status" value="fixed" class="primary">Đánh dấu đã fix</button>
-          <button type="submit" name="status" value="ignored" class="ignore">Bỏ qua (false positive)</button>
-        </div>
-        {% elif current_role == 'member' %}
-        <div class="action-row">
-          <button type="submit" name="status" value="in_progress" class="primary">Nhận xử lý finding này</button>
-        </div>
-        <div style="color:var(--text-dim);font-size:12px;margin-top:10px;">Member không thể tự đánh dấu fixed hoặc ignored; Owner sẽ xác nhận sau khi review/quét lại.</div>
-        {% else %}
-        <div style="color:var(--text-dim);font-size:12px;margin-top:10px;">Bạn chỉ có quyền xem (Viewer).</div>
-        {% endif %}
-      </form>
-    </div>
-  </div>
-
+  {% if is_sla_overdue %}<span class="status-pill failed">Quá hạn SLA</span>{% endif %}
 </div>
 
+{% set grade = severity_evidence(finding) %}
+<section class="panel" style="margin-top:18px">
+  <div class="panel-head"><h2>Căn cứ mức độ</h2></div>
+  <div style="padding:16px;line-height:1.6">
+    <p><b>Mức lưu trong SentriAI:</b> {{ 'Chưa xác định' if finding.severity == 'unknown' else finding.severity|capitalize }} · <b>Mức gốc:</b> {{ grade.original }}{% if grade.confidence %} · <b>Confidence:</b> {{ grade.confidence }}{% endif %}</p>
+    {% if grade.cwe %}<p><b>CWE do công cụ cung cấp:</b> {{ grade.cwe }}</p>{% endif %}
+    {% if grade.vectors %}<p><b>Vector trong dữ liệu nguồn:</b> {{ grade.vectors|join('; ') }}. Đây là thông tin tham khảo; chưa xác định vector nào tạo ra điểm tối đa.</p>{% endif %}
+    <p>{{ grade.reason }}</p>
+    <p class="sub">{{ grade.verification }} Không tự nâng Critical chỉ theo CWE.</p>
+    {% if grade.reference %}<a href="{{ grade.reference }}" target="_blank" rel="noopener">Tài liệu công cụ ↗</a>{% endif %}
+  </div>
+</section>
+
+<div style="display:grid;grid-template-columns:1.15fr .85fr;gap:18px">
+  <section class="panel">
+    <div class="panel-head"><h2>Evidence và vị trí lỗi</h2><div class="sub mono">{{ finding.file_path or '-' }}{% if finding.line_number %}:{{ finding.line_number }}{% endif %}</div></div>
+    <div style="padding:16px">
+      <div class="finding-location"><span>VỊ TRÍ PHÁT HIỆN</span><strong class="mono">{{ finding.file_path or 'Không xác định file' }}{% if finding.line_number %}<b>:{{ finding.line_number }}</b>{% else %}<small class="sub"> · Scanner không cung cấp dòng chính xác</small>{% endif %}</strong></div>
+      {% if finding.code_snippet %}<div class="code-block mono">{{ finding.code_snippet }}</div>{% endif %}
+      <p>Phát hiện bởi <b>{{ finding.tool }}</b>{% if finding.rule_id %} · rule <span class="mono">{{ finding.rule_id }}</span>{% endif %}</p>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Phân công, trạng thái & SLA</h2></div>
+    <div style="padding:16px">
+      <p class="sub">Người xử lý</p><b>{{ finding.assignee.name if finding.assignee else 'Chưa phân công' }}</b>
+      <p class="sub" style="margin-top:13px">Hạn xử lý</p><b class="mono">{{ finding.due_at|vn_time if finding.due_at else 'Không áp dụng' }}</b>
+      {% if current_role == 'owner' %}
+      <form method="POST" action="{{ url_for('assign_finding', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:14px">
+        <select name="assignee_user_id" required style="flex:1"><option value="">Chọn người xử lý</option>{% for member in assignable_members %}<option value="{{ member.user_id }}" {% if finding.assignee_user_id == member.user_id %}selected{% endif %}>{{ member.user.name }} · {{ member.role }}</option>{% endfor %}</select><button class="mini-btn">Giao việc</button>
+      </form>
+      {% endif %}
+      {% if current_role in ['owner', 'member'] %}
+      <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:12px">
+        <select name="status" style="flex:1">
+          {% if current_role == 'owner' %}<option value="new" {% if finding.status == 'new' %}selected{% endif %}>Mới</option>{% endif %}
+          <option value="in_progress" {% if finding.status == 'in_progress' %}selected{% endif %}>Đang xử lý</option>
+          {% if current_role == 'owner' %}<option value="fixed" {% if finding.status == 'fixed' %}selected{% endif %}>Đã xác nhận fix</option><option value="ignored" {% if finding.status == 'ignored' %}selected{% endif %}>Bỏ qua</option>{% endif %}
+        </select><button class="mini-btn">Cập nhật</button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px">
+  <section class="panel">
+    <div class="panel-head"><h2>Hướng dẫn có căn cứ từ scanner</h2><span class="tool-tag">{{ scanner_guidance.source }}</span></div>
+    <div style="padding:16px;font-size:12px;line-height:1.65">
+      <p><b>Kiểm tra an toàn:</b> {{ scanner_guidance.triage }}</p>
+      <p><b>Hướng khắc phục:</b> {{ scanner_guidance.remediation }}</p>
+      <p><b>Test lại:</b> {{ scanner_guidance.retest }}</p>
+      {% if scanner_guidance.reference %}<p><a class="filter-chip" target="_blank" rel="noopener" href="{{ scanner_guidance.reference }}">Tài liệu tham chiếu ↗</a></p>{% endif %}
+      <p class="sub">Đây là hướng dẫn cố định theo tool/rule/CVE; không phải nội dung Gemini tạo ra.</p>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>Phân tích theo ngữ cảnh bằng Gemini</h2></div>
+    <div style="padding:16px">
+      {% if finding.ai_explanation %}
+      <div class="ai-box"><div class="ai-label"><span class="ai-dot"></span>Gemini · {{ ai_versions[0].model_name if ai_versions else 'bản cũ' }}</div><div style="white-space:pre-wrap">{{ finding.ai_explanation }}</div></div>
+      <div style="margin-top:12px;padding:11px 12px;border:1px solid var(--border);border-radius:9px;font-size:12px;line-height:1.6">
+        <b>Căn cứ đã cấp cho Gemini</b>
+        {% if citation_check.verified %}<span class="status-pill completed" style="margin-left:6px">Citation hợp lệ: {{ citation_check.cited_ids|join(', ') }}</span>{% else %}<span class="status-pill failed" style="margin-left:6px">Chưa xác thực citation</span>{% endif %}
+        <div class="sub" style="margin-top:6px">Gemini chỉ được yêu cầu phân tích từ các nguồn dưới đây. Citation hợp lệ xác nhận mã nguồn tham chiếu có tồn tại trong evidence; không tự động chứng minh mọi kết luận là đúng.</div>
+        {% for source in ai_evidence.sources %}<details style="margin-top:7px"><summary><b>[{{ source.id }}]</b> {{ source.label }}</summary><div class="mono" style="white-space:pre-wrap;padding:7px 0;max-height:150px;overflow:auto">{{ source.content }}</div>{% if source.url %}<a target="_blank" rel="noopener" href="{{ source.url }}">Mở tài liệu chính thức ↗</a>{% endif %}</details>{% endfor %}
+      </div>
+      <div class="sub" style="margin-top:10px;padding:9px 10px;border-left:3px solid #cdddf1;background:#f7faff">Minh bạch AI của project: {{ ai_quality_stats.total }} phân tích · {{ ai_quality_stats.verified }}/{{ ai_quality_stats.checked }} có citation hợp lệ{% if ai_quality_stats.legacy %} · {{ ai_quality_stats.legacy }} bản cũ chưa kiểm tra{% endif %}{% if ai_quality_stats.helpful_rate is not none %} · {{ ai_quality_stats.helpful_rate }}% phản hồi “Hữu ích”{% endif %}.</div>
+      {% else %}<p class="sub">Chưa có phân tích AI cho finding này.</p>{% endif %}
+      {% if current_role in ['owner', 'member'] %}
+      <form method="POST" action="{{ url_for('generate_finding_explanation', project_id=project.id, finding_id=finding.id) }}" style="margin-top:12px"><button class="scan-btn">{% if finding.ai_explanation %}Phân tích lại bằng Gemini{% else %}Phân tích bằng Gemini{% endif %}</button></form>
+      {% if finding.ai_explanation %}<form method="POST" action="{{ url_for('rate_ai_explanation', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:10px"><button class="mini-btn" name="rating" value="helpful">Hữu ích</button><button class="mini-btn" name="rating" value="not_helpful">Chưa hữu ích</button>{% if my_ai_feedback %}<span class="sub">Bạn đã đánh giá: {{ my_ai_feedback.rating }}</span>{% endif %}</form>{% endif %}
+      <form method="POST" action="{{ url_for('ask_ai_about_finding', project_id=project.id, finding_id=finding.id) }}" style="margin-top:10px"><textarea name="question" required maxlength="1800" rows="2" style="width:100%;resize:vertical" placeholder="Hỏi tiếp về finding này..."></textarea><button class="mini-btn" style="margin-top:7px">Hỏi tiếp trong chat AI</button></form>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+{% if ai_versions|length > 1 %}
+<section class="panel" style="margin-top:18px"><div class="panel-head"><h2>Lịch sử phân tích Gemini</h2><div class="sub">Phân tích mới không xóa bản cũ</div></div><div style="padding:0 16px">{% for version in ai_versions %}<details style="padding:10px 0;border-bottom:1px solid var(--border)"><summary class="mono">{{ version.created_at|vn_time }} · {{ version.model_name }} · {{ version.prompt_version }}</summary><div style="white-space:pre-wrap;padding:10px 0;font-size:12px">{{ version.response }}</div></details>{% endfor %}</div></section>
+{% endif %}
+
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px">
+  <section class="panel"><div class="panel-head"><h2>Trao đổi xử lý</h2></div><div style="padding:16px">{% for comment in comments %}<div style="padding:9px 0;border-bottom:1px solid var(--border)"><b>{{ comment.author.name }}</b> <span class="sub">{{ comment.created_at|vn_time }}</span><div>{{ comment.content }}</div></div>{% else %}<p class="sub">Chưa có trao đổi.</p>{% endfor %}{% if current_role in ['owner','member'] %}<form method="POST" action="{{ url_for('add_finding_comment', project_id=project.id, finding_id=finding.id) }}" style="margin-top:12px"><textarea name="content" maxlength="2000" required rows="3" style="width:100%;resize:vertical" placeholder="Ghi chú cách xử lý hoặc kết quả test lại..."></textarea><button class="mini-btn" style="margin-top:7px">Lưu ghi chú</button></form>{% endif %}</div></section>
+  <section class="panel"><div class="panel-head"><h2>Lịch sử trạng thái</h2></div><div style="padding:16px">{% for log in logs %}<div style="padding:8px 0;border-bottom:1px solid var(--border)"><b>{{ log.old_status or '—' }}</b> → <b>{{ log.new_status }}</b><div class="sub">{{ log.changed_at|vn_time }}{% if log.note %} · {{ log.note }}{% endif %}</div></div>{% else %}<p class="sub">Chưa có lịch sử cập nhật.</p>{% endfor %}</div></section>
+</div>
 {% endblock %}

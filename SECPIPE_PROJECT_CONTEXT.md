@@ -1,12 +1,12 @@
-# SecPipe — Project Context & 3-Month Development Plan
+# SentriAI — Project Context & 3-Month Development Plan
 
 > **Mục đích của tài liệu này:** Đây là nguồn bối cảnh chính cho mọi AI hoặc thành viên phát triển dự án. Đọc tài liệu này trước khi đề xuất, sửa mã hay mở rộng chức năng. Không ghi token, mật khẩu, chat ID, webhook secret hoặc dữ liệu nhạy cảm vào tài liệu, source code hay commit.
 
 ## 1. Tổng quan đề tài
 
-**Tên đề tài đề xuất:** *SecPipe — nền tảng DevSecOps tích hợp SAST, SCA, DAST và LLM hỗ trợ triage lỗi bảo mật cho nhóm phát triển.*
+**Tên hệ thống:** *SentriAI — Trợ lý AI hỗ trợ phân tích và khắc phục lỗ hổng bảo mật.*
 
-SecPipe là ứng dụng web giúp một nhóm phát triển kết nối repository, quét bảo mật, theo dõi vòng đời các lỗ hổng, nhận cảnh báo và nhận giải thích/gợi ý sửa lỗi. Mục tiêu không phải xây dựng SIEM, GitHub hay một chatbot bảo mật tổng quát; mục tiêu là làm chắc một pipeline bảo mật mã nguồn có thể demo end-to-end.
+SentriAI là ứng dụng web giúp một nhóm phát triển kết nối repository, quét bảo mật, theo dõi vòng đời các lỗ hổng, nhận cảnh báo và nhận giải thích/gợi ý sửa lỗi. Mục tiêu không phải xây dựng SIEM, GitHub hay một chatbot bảo mật tổng quát; mục tiêu là làm chắc một pipeline bảo mật mã nguồn có thể demo end-to-end.
 
 **Thời gian thực hiện:** 3 tháng, toàn thời gian.
 
@@ -28,7 +28,7 @@ SecPipe là ứng dụng web giúp một nhóm phát triển kết nối reposit
 | SCA | OSV-Scanner cho dependency vulnerability |
 | DAST | OWASP ZAP Baseline/passive mặc định; Active/Full Scan chỉ khi Owner xác nhận quyền và tác động |
 | Source control integration | GitHub webhook có HMAC SHA-256; có thể mở rộng GitHub App/API sau |
-| Notification | Telegram Bot API |
+| Notification | Thông báo nội bộ theo project |
 | AI (kế hoạch) | LLM giải thích finding và đề xuất remediation, có redaction/cache/evaluation |
 
 ## 3. Chức năng đã có
@@ -57,12 +57,11 @@ SecPipe là ứng dụng web giúp một nhóm phát triển kết nối reposit
 - Có nút quét thủ công.
 - GitHub webhook có xác thực `X-Hub-Signature-256`; nhận `push` và chạy scan nền.
 
-### 3.4 Thông báo Telegram
+### 3.4 Thông báo nội bộ
 
-- Gửi tổng hợp finding mới/fixed hoặc thông báo scan thất bại.
-- Chỉ đánh dấu scan là đã thông báo khi Telegram trả thành công.
-- Đã HTML-escape dữ liệu động trong nội dung Telegram để tránh lỗi parse HTML.
-- Bot token/chat ID lấy từ biến môi trường `TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID`.
+- Thông báo khi Owner giao finding cho Member trong cùng project.
+- Không gửi tên project hoặc dữ liệu finding sang nền tảng bên thứ ba.
+- Lịch sử scan và trạng thái lỗi được xem trực tiếp trên Dashboard.
 
 ## 4. Các vấn đề kỹ thuật phải sửa trước khi mở rộng
 
@@ -85,7 +84,7 @@ Các mục trong phần này là nền tảng. Không nên thêm nhiều UI/feat
 
 4. **Quản lý secrets.**
    - Không hardcode token, password, webhook secret hoặc API key.
-   - Đưa `SECRET_KEY`, Telegram token, GitHub credential, LLM key vào environment variable hoặc secret manager.
+   - Đưa `SECRET_KEY`, GitHub credential, LLM key vào environment variable hoặc secret manager.
    - Revoke/regenerate mọi token đã từng bị lộ trong console, source code hoặc chat.
 
 5. **Production safety.**
@@ -99,7 +98,7 @@ Các mục trong phần này là nền tảng. Không nên thêm nhiều UI/feat
 1. Webhook scan không nên chạy bằng daemon thread trong process web; dùng job queue/worker.
 2. Lưu và deduplicate `X-GitHub-Delivery` để tránh scan lặp khi GitHub redeliver webhook.
 3. Quét đúng commit trong payload, không chỉ clone branch mới nhất vì push liên tiếp có thể gây lệch commit.
-4. Thông báo Telegram nên được gửi ngay khi job scan hoàn tất, không phụ thuộc người dùng có mở overview hay không.
+4. Mở rộng trung tâm thông báo nội bộ khi job scan hoàn tất, không phụ thuộc người dùng có mở overview hay không.
 5. Thêm log có cấu trúc và trang theo dõi trạng thái job/tool scan.
 
 ## 5. Chức năng kế hoạch
@@ -249,7 +248,7 @@ Một feature được coi là hoàn tất khi có:
 - Test RBAC/IDOR/CSRF cho các route thay đổi dữ liệu.
 - Test webhook signature, duplicate delivery và scan đúng commit.
 - Test parser/normalizer cho Bandit, Semgrep, OSV-Scanner và ZAP bằng fixture JSON.
-- Test Telegram/LLM bằng mock, không gọi API thật.
+- Test LLM bằng mock, không gọi API thật.
 - Smoke test end-to-end cho create team → invite → scan → finding → triage → report.
 
 ## 8. Lộ trình 12 tuần
@@ -259,7 +258,7 @@ Một feature được coi là hoàn tất khi có:
 | 1–2 | Sửa nền tảng pipeline | Stable fingerprint, scan/tool status, migration, tests diff/pipeline, secret config |
 | 3–4 | Account + Team/RBAC | Registration, invitation, team page, project role, audit log |
 | 5–6 | DAST core | ZAP Baseline, target validation, ZAP normalizer, dashboard result |
-| 7 | Vận hành và lifecycle | Queue/job status, Telegram sau scan, risk acceptance, trend/policy |
+| 7 | Vận hành và lifecycle | Queue/job status, thông báo nội bộ, risk acceptance, trend/policy |
 | 8–9 | LLM assistant | Redaction, structured prompt/output, cache, UI, evaluation dataset |
 | 10 | Tích hợp và report | PDF/CSV, GitHub reliability, CI status hoặc SARIF nếu còn thời gian |
 | 11 | Hardening | Security review theo OWASP ASVS, tests end-to-end, performance/error handling |

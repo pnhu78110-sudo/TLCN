@@ -1,7 +1,7 @@
 
 > **Đề tài:** Xây dựng trợ lý AI hỗ trợ phân tích và khắc phục lỗ hổng bảo mật phần mềm.
 >
-> **Tên hệ thống:** SecPipe — nền tảng DevSecOps tích hợp quét SAST, SCA, DAST và hướng tới trợ lý AI hỗ trợ triage/remediation.
+> **Tên hệ thống:** SentriAI — Trợ lý AI hỗ trợ phân tích và khắc phục lỗ hổng bảo mật, tích hợp quét SAST, SCA, DAST.
 
 ## 1. Phần có thể trình bày 
 
@@ -12,7 +12,7 @@ Hệ thống hiện kết hợp:
 - **SAST:** Bandit và Semgrep để kiểm tra lỗi trong source code.
 - **SCA:** OSV-Scanner để phát hiện dependency có CVE/lỗ hổng đã biết.
 - **DAST:** OWASP ZAP để quét ứng dụng đang chạy, hỗ trợ cả localhost và URL staging/Render.
-- **Workflow:** lịch sử scan, trạng thái từng tool, so sánh finding giữa các lần scan, phân quyền Owner/Member/Viewer và Telegram notification.
+- **Workflow:** lịch sử scan, trạng thái từng tool, so sánh finding giữa các lần scan, phân quyền Owner/Member/Viewer và thông báo nội bộ.
 
 Điểm hướng tới của đề tài là không chỉ “báo lỗi”, mà cung cấp ngữ cảnh như file, dòng code, URL bị ảnh hưởng, mức độ rủi ro và sau đó dùng LLM để giải thích nguyên nhân, đề xuất cách sửa và hỗ trợ hội thoại với developer.
 
@@ -43,13 +43,13 @@ Hệ thống hiện kết hợp:
 | SAST | Clone Git repository tạm thời, chạy Bandit và Semgrep, lưu file/dòng/rule/snippet. |
 | SCA | Chạy OSV-Scanner trên dependency/lockfile và quy đổi mức độ theo CVSS. |
 | Code Scan (SAST/SCA) | Nút Quét ngay chỉ chạy Bandit, Semgrep, OSV-Scanner; finding và diff được cập nhật theo các lần Code Scan. |
-| DAST Baseline | ZAP passive scan trên localhost hoặc URL staging/Render, chạy bằng nút Quét DAST riêng; finding/lịch sử không gộp với Code Scan. |
+| DAST Baseline | ZAP passive scan trên localhost hoặc URL staging/Render, chạy bằng nút Quét DAST riêng; finding/lịch sử không gộp với Code Scan. Hỗ trợ form-login POST bằng test account qua ZAP Context tạm thời. |
 | DAST Active | ZAP Full Scan + Ajax Spider, chỉ Owner cấu hình và chạy riêng; bắt buộc xác nhận quyền quét và xác nhận việc gửi payload. Có giới hạn thời gian để tránh job chạy vô hạn. |
 | Background job | Local dùng thread nền; production có thể bật Celery + Redis qua cấu hình môi trường. Dashboard hiển thị queued/running/completed/partial/failed và trạng thái từng tool. |
 | Báo cáo & biểu đồ | Có trang báo cáo theo project: severity, trạng thái xử lý, finding theo tool, xu hướng tối đa 8 lần quét và xuất PDF/Markdown. |
 | Quản lý kết quả | Lưu lịch sử, xóa một lần quét/xóa lịch sử, hiển thị theo giờ Việt Nam, tránh dùng scan lỗi để kết luận lỗi cũ đã fix. |
-| Thông báo | Có tích hợp Telegram; cấu hình qua biến môi trường, không hard-code token. |
-| LLM / Gemini | Owner/Member có thể yêu cầu Gemini phân tích từng finding và chat theo project; lưu lịch sử chat riêng theo user/project, có giới hạn tần suất, giới hạn context và che chuỗi secret cơ bản trước khi gửi. Chưa có đánh giá định lượng chất lượng câu trả lời. |
+| Thông báo | Thông báo nội bộ theo project khi giao finding; không gửi dữ liệu scan ra nền tảng bên thứ ba. |
+| LLM / Gemini | Owner/Member có thể xem guidance xác định từ scanner, yêu cầu Gemini phân tích từng finding và chat theo project; Gemini bị giới hạn vào evidence do hệ thống tạo, phải trích dẫn nguồn E1–E3 và UI hiển thị nguồn đã cấp/citation hợp lệ. |
 
 ## 4. Kiến trúc hiện tại
 
@@ -70,7 +70,7 @@ Người dùng / Team
        │
        ├── Dashboard / detail file-dòng-code / severity
        ├── Báo cáo Markdown + biểu đồ xu hướng
-       ├── Telegram notification
+       ├── Thông báo nội bộ theo project
        └── Gemini: giải thích finding, đề xuất fix, chat assistant
 ```
 
@@ -78,7 +78,7 @@ Người dùng / Team
 
 1. Owner hoặc Member nhấn **Quét ngay**.
 2. SecPipe tạo `ScanRun` trạng thái `queued`, trả giao diện ngay và chạy worker nền.
-3. Worker clone repo, lần lượt chạy Bandit, Semgrep, OSV-Scanner; nếu bật DAST thì chạy ZAP.
+3. Code Scan worker clone repo rồi chạy Bandit, Semgrep, OSV-Scanner; DAST worker chỉ dùng target URL và chạy ZAP, không phụ thuộc clone repository.
 4. Mỗi tool có `ScanToolRun` riêng: `running`, `completed` hoặc `failed`.
 5. Finding được chuẩn hóa và lưu với fingerprint ổn định để so sánh lần scan tiếp theo.
 6. Nếu một tool lỗi, toàn scan là `partial`/`failed`, không được dùng làm mốc để nói finding cũ đã được sửa.
@@ -118,7 +118,7 @@ Ngoài phạm vi: zero-day, mọi biến thể CVE, pentest thủ công hoàn ch
 1. Mở Docker Desktop, chạy Juice Shop ở `http://localhost:3000`.
 2. Chạy Active DAST trước buổi báo cáo một lần và chờ hoàn tất để giữ sẵn finding High trong lịch sử.
 3. Chuẩn bị một repository có dependency cũ hoặc code mẫu có lỗi để SAST/SCA có finding rõ ràng.
-4. Không để Telegram token, GitHub token, SMTP password hoặc Gemini API key xuất hiện trên màn hình.
+4. Không để GitHub token, SMTP password hoặc Gemini API key xuất hiện trên màn hình.
 
 ### Demo trực tiếp (5–7 phút)
 
@@ -149,11 +149,11 @@ SecPipe không cố tự phát minh lại Bandit, Semgrep hay ZAP. Giá trị c�
 | Hạn chế hiện tại | Hướng hoàn thiện |
 |---|---|
 | Celery/Redis cần được vận hành riêng khi deploy; thread vẫn là mặc định cho local demo. | Cấu hình `SCAN_WORKER_MODE=celery`, Redis và chạy Celery worker; giai đoạn sau thêm cancel/retry thực sự. |
-| Active Scan chưa có authenticated scan. Mỗi project/target có thể dùng form login, API/JWT hoặc OAuth khác nhau nên không có luồng chung. | Cấu hình riêng theo project: loại auth, URL/endpoint, field hoặc JSON request, dấu hiệu login thành công, test account riêng, ZAP Context và allowlist route. Không dùng tài khoản production. |
-| Gemini phụ thuộc API key, phản hồi có thể sai hoặc thiếu ngữ cảnh. | Thêm bộ đánh giá có ground truth, chấm độ đúng/hữu ích/hallucination; cân nhắc cache theo fingerprint và duyệt câu trả lời trước khi xuất báo cáo. |
+| Authenticated DAST hỗ trợ Form POST chuẩn và API JSON/JWT (đọc token theo JSON path, gắn HTTP header). OAuth/SSO, CAPTCHA, MFA và luồng nhiều bước chưa có. | Mở rộng automation plan riêng theo project: dấu hiệu login thành công, route allowlist và test account riêng. Không dùng tài khoản production. |
+| Gemini phụ thuộc API key, phản hồi có thể sai hoặc thiếu ngữ cảnh. | Đã dùng grounded prompt, evidence snapshot và kiểm tra citation; bước tiếp theo là bổ sung CWE/OWASP knowledge base theo rule để bao phủ nhiều loại finding hơn. |
 | CSRF token, rate limit in-memory và audit log đã có; rate limit cần Redis khi chạy nhiều web instance. | Dùng Flask-Limiter/Redis, CSP và audit log mở rộng cho mọi loại hành động. |
 | SQLite phù hợp demo/local. | Chuyển PostgreSQL khi deploy multi-user. |
-| Chưa có đánh giá định lượng LLM. | Tạo bộ finding có ground truth; đo độ đúng, tính hữu ích remediation và tỷ lệ hallucination. |
+| Citation hợp lệ không tự chứng minh mọi suy luận của LLM đều đúng. | Bổ sung mapping rule → CWE/OWASP/NVD và có thể test lại fix bằng scanner/test suite khi cần chứng minh remediation. |
 
 ## 9. Dự án và nghiên cứu liên quan
 

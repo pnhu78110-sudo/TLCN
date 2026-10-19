@@ -1,31 +1,69 @@
+import json
 from models import Base, ScanRun, Finding, FindingStatusLog
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 
-def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code") -> dict:
+def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
+                         scan_profile: str | None = None) -> dict:
     """
     So sánh 2 scan_run gần nhất của 1 project.
     Trả về dict: {"new": [...], "fixed": [...], "unchanged": [...]}
     Mỗi phần tử trong list là 1 object Finding.
     """
-    runs = (
-        session.query(ScanRun)
-        .filter_by(project_id=project_id)
-        .filter(ScanRun.status == "completed")
-        .filter(ScanRun.scan_scope == scan_scope)
-        .order_by(ScanRun.created_at.desc())
-        .limit(2)
-        .all()
-    )
+    query = (session.query(ScanRun).filter_by(project_id=project_id)
+             .filter(ScanRun.status.in_(["completed", "partial"]))
+             .filter(ScanRun.scan_scope == scan_scope))
 
-    # Chưa đủ 2 lần quét để so sánh -> toàn bộ finding của lần quét duy nhất (nếu có)
-    # đều tính là "new"
-    if len(runs) < 2:
-        first_run_findings = runs[0].findings if runs else []
-        return {"new": first_run_findings, "fixed": [], "unchanged": []}
+    # Baseline and Active ZAP scans are distinct observations. Comparing them
+    # makes a route that Active did not visit look "fixed", which is false.
+    # ``legacy`` is intentionally kept out of a new profile comparison because
+    # its historic profile cannot be known reliably.
+    if scan_scope == "dast" and scan_profile and scan_profile != "legacy":
+        query = query.filter(ScanRun.scan_profile == scan_profile)
+    runs = query.order_by(ScanRun.created_at.desc()).all()
 
-    latest_run, previous_run = runs[0], runs[1]
+    # A partial run may show newly found issues, but it must never mark an
+    # older finding fixed: one scanner may have failed or not completed.
+    latest_observed = runs[0] if runs else None
+    if latest_observed and latest_observed.status == "partial":
+        previous_completed = next((run for run in runs[1:] if run.status == "completed"), None)
+        latest_by_fp = {finding.fingerprint: finding for finding in latest_observed.findings}
+        previous_by_fp = ({finding.fingerprint: finding for finding in previous_completed.findings}
+                          if previous_completed else {})
+        return {
+            "new": [finding for fp, finding in latest_by_fp.items() if fp not in previous_by_fp],
+            "fixed": [],
+            "unchanged": [finding for fp, finding in latest_by_fp.items() if fp in previous_by_fp],
+            "is_partial": True,
+        }
+
+    completed_runs = [run for run in runs if run.status == "completed"]
+    # Chưa đủ 2 lần quét đáng tin cậy để so sánh -> toàn bộ finding của lần gần nhất là "new".
+    if len(completed_runs) < 2:
+        first_run_findings = completed_runs[0].findings if completed_runs else []
+        return {"new": first_run_findings, "fixed": [], "unchanged": [], "is_partial": False}
+
+    latest_run, previous_run = completed_runs[0], completed_runs[1]
+
+    if scan_scope == "dast":
+        # Historic runs lack a target snapshot; different targets, strategies
+        # or time budgets are not a meaningful new/fixed comparison.
+        fields = ("dast_target_snapshot", "dast_target_type", "dast_web_discovery", "dast_scan_preset")
+        if (not latest_run.dast_target_snapshot or not previous_run.dast_target_snapshot or
+                any(getattr(latest_run, field) != getattr(previous_run, field) for field in fields)):
+            return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
+                    "comparison_unavailable": True}
+        try:
+            latest_auth = json.loads(latest_run.dast_preflight_json or "{}")
+            previous_auth = json.loads(previous_run.dast_preflight_json or "{}")
+        except (TypeError, ValueError):
+            latest_auth, previous_auth = {}, {}
+        if (not latest_auth.get("auth_mode") or not previous_auth.get("auth_mode") or
+                any(latest_auth.get(field) != previous_auth.get(field)
+                    for field in ("auth_mode", "auth_status", "auth_verify_url"))):
+            return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
+                    "comparison_unavailable": True}
 
     latest_by_fp = {f.fingerprint: f for f in latest_run.findings}
     previous_by_fp = {f.fingerprint: f for f in previous_run.findings}
@@ -36,6 +74,10 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code") -> 
     fixed_findings = [
         f for fp, f in previous_by_fp.items() if fp not in latest_by_fp
     ]
+    # Absence from an adaptive/time-limited crawl is not evidence of a fix.
+    # Even matching presets do not prove the same requests were exercised.
+    if scan_scope == "dast":
+        fixed_findings = []
     unchanged_findings = [
         f for fp, f in latest_by_fp.items() if fp in previous_by_fp
     ]
@@ -44,41 +86,22 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code") -> 
         "new": new_findings,
         "fixed": fixed_findings,
         "unchanged": unchanged_findings,
+        "is_partial": False,
     }
 
 
 def apply_diff_to_status(session, project_id: int, changed_by_user_id: int | None = None,
-                         scan_scope: str = "code"):
+                         scan_scope: str = "code", scan_profile: str | None = None):
     """
-    Gọi sau diff_latest_two_runs(): tự động cập nhật status + ghi log cho
-    những finding được coi là "đã fix" (biến mất ở lần quét mới nhất).
+    Compatibility wrapper for callers that need scan-diff metrics.
 
-    Finding "fixed" ở đây chỉ áp dụng cho finding của LẦN QUÉT TRƯỚC (previous_run),
-    vì finding của lần mới nhất không có trong DB nữa để mà update.
-    Thực tế: finding cũ trong DB (record cũ, scan_run_id = previous_run.id) được
-    đánh dấu status = "fixed", còn record ở latest_run vẫn giữ nguyên vì nó không
-    còn tồn tại (không được ghi lại) -> đây là lý do "fixed" nghĩa là "không xuất
-    hiện lại", không phải xoá record cũ.
+    A scanner can only say a fingerprint was not observed in another run.  It
+    cannot prove a human fix, especially when Baseline and Active DAST discover
+    different routes.  Therefore this function deliberately does *not* change
+    Finding.status.  Only the explicit owner/member workflow may set ``fixed``.
     """
-    diff = diff_latest_two_runs(session, project_id, scan_scope)
+    diff = diff_latest_two_runs(session, project_id, scan_scope, scan_profile)
 
-    for finding in diff["fixed"]:
-        if finding.status == "fixed":
-            continue  # đã đánh dấu rồi, tránh ghi log trùng
-
-        old_status = finding.status
-        finding.status = "fixed"
-
-        log_entry = FindingStatusLog(
-            finding_id=finding.id,
-            changed_by=changed_by_user_id,
-            old_status=old_status,
-            new_status="fixed",
-            note="Tự động đánh dấu đã fix vì không còn xuất hiện ở lần quét mới nhất",
-        )
-        session.add(log_entry)
-
-    session.commit()
     return diff
 
 

@@ -1,0 +1,316 @@
+import json
+import re
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+from diff_logic import diff_latest_two_runs
+from models import Base, Finding, Project, ScanRun, Team
+from pipeline import ScannerError, _finding_fingerprint, _redact_dast_payload, _write_auto_dast_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin
+from dast_preflight import _OPENAPI_PROBE, _PROBE
+from db_migrations import migrate_schema
+from dast_coverage import compare_discovered_requests
+from pipeline import _read_discovered_requests
+
+
+def test_har_discovery_summarizes_methods_and_redacts_secrets(tmp_path):
+    har = tmp_path / "messages.har"
+    entries = [
+        {"request": {"method": "POST", "url": "http://example.test/api/users/123?token=SECRET", "headers": [{"name": "Authorization", "value": "Bearer SECRET"}], "postData": {"text": "password=SECRET"}}},
+        {"request": {"method": "GET", "url": "http://example.test/api/users/a%40b.test"}},
+        {"request": {"method": "GET", "url": "http://outside.test/private"}},
+        {"request": {"method": "POST", "url": "http://example.test/api/users/123?token=OTHER"}},
+    ]
+    har.write_text(json.dumps({"log": {"entries": entries}}), encoding="utf-8")
+    result = _read_discovered_requests(str(har), "http://example.test")
+    assert result["total"] == 2
+    assert {item["method"] for item in result["items"]} == {"GET", "POST"}
+    assert all(item["url"] == "http://example.test/api/users/{value}" for item in result["items"])
+    assert "SECRET" not in json.dumps(result) and "password" not in json.dumps(result)
+    assert _read_discovered_requests(str(har), "http://example.test", max_bytes=1) is None
+
+
+def test_coverage_comparison_never_guesses_for_old_or_truncated_runs():
+    old = {"requests": {"items": [{"method": "GET", "url": "http://x/a"}], "truncated": False}}
+    new = {"requests": {"items": [{"method": "POST", "url": "http://x/b"}], "truncated": False}}
+    comparison = compare_discovered_requests(new, old)
+    assert comparison["added"] == [("POST", "http://x/b")]
+    assert comparison["missing"] == [("GET", "http://x/a")]
+    assert compare_discovered_requests(new, {}) is None
+    assert compare_discovered_requests(new, {"requests": {"items": [], "truncated": True}}) is None
+
+
+def test_coverage_template_reads_dict_items_not_dict_method():
+    from jinja2 import Environment, FileSystemLoader
+    env = Environment(loader=FileSystemLoader("templates"))
+    env.filters["vn_time"] = lambda value: value
+    env.filters["scan_duration"] = lambda value: value
+    template = env.get_template("overview.html")
+    assert template is not None
+    snippet = env.from_string("{% for item in observed['items'] %}{{ item.method }} {{ item.url }}{% endfor %}")
+    assert snippet.render(observed={"items": [{"method": "GET", "url": "http://example.test/"}]}) == "GET http://example.test/"
+
+
+def test_auto_plan_keeps_passive_without_active_or_import(tmp_path):
+    compile(_OPENAPI_PROBE, "<docker-openapi-probe>", "exec")
+    compile(_PROBE, "<docker-preflight-probe>", "exec")
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "baseline", openapi_document={"paths": {}})
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    kinds = [job["type"] for job in plan["jobs"]]
+    assert "spider" in kinds and "spiderClient" in kinds
+    assert "activeScan" not in kinds and "openapi" not in kinds
+    assert kinds.index("passiveScan-wait") < kinds.index("spiderClient")
+    assert plan["jobs"][kinds.index("spiderClient")]["parameters"]["runOnlyIfModern"]
+    assert plan["env"]["contexts"][0]["excludePaths"]
+
+
+def test_client_plan_excludes_common_sensitive_paths_without_claiming_complete_safety(tmp_path):
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "baseline")
+    with open(path, encoding="utf-8") as handle:
+        excluded = json.load(handle)["env"]["contexts"][0]["excludePaths"][0]
+    for path in ("/logout", "/admin/delete/3", "/reset?code=1", "/disable"):
+        assert re.match(excluded, "http://example.test" + path)
+    assert not re.match(excluded, "http://example.test/products")
+
+
+def test_auto_plan_imports_local_spec_and_overrides_server(tmp_path):
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test:8000", 1, 2, "active", openapi_document={"openapi": "3.0.0", "paths": {}})
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    job = next(job for job in plan["jobs"] if job["type"] == "openapi")
+    assert job["parameters"]["apiFile"] == "/zap/wrk/openapi.json"
+    assert job["parameters"]["targetUrl"] == "http://example.test:8000"
+
+
+def test_client_hint_enables_browser_discovery(tmp_path):
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "baseline", client_hint=True)
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    client = next(job for job in plan["jobs"] if job["type"] == "spiderClient")
+    assert client["parameters"]["runOnlyIfModern"] is False
+
+
+def test_browser_auth_starts_with_link_only_ajax_spider(tmp_path):
+    auth = {"mode": "browser", "login_url": "http://example.test/login"}
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "baseline", auth=auth)
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    assert plan["jobs"][0]["type"] == "requestor"
+    assert plan["jobs"][0]["requests"] == [{"url": "http://example.test", "method": "GET"}]
+    assert plan["jobs"][1]["type"] == "spiderAjax"
+    assert plan["jobs"][1]["parameters"]["elements"] == ["a"]
+
+
+def test_two_origin_plan_uses_one_budget_and_checks_session(tmp_path):
+    auth = {"mode": "browser", "login_url": "http://example.test:5173/login",
+            "verify_url": "http://example.test:5001/me"}
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test:5173", 1, 4, "active",
+                                 auth=auth, extra_origin="http://example.test:5001")
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    context = plan["env"]["contexts"][0]
+    assert len(context["includePaths"]) == 2
+    assert context["urls"] == ["http://example.test:5173"]
+    scan = next(job for job in plan["jobs"] if job["type"] == "activeScan")
+    assert "url" not in scan["parameters"]
+    assert "user" not in scan["parameters"]
+    assert scan["parameters"]["maxScanDurationInMins"] == 4
+    jobs = [job["type"] for job in plan["jobs"]]
+    ajax = next(job for job in plan["jobs"] if job["type"] == "spiderAjax")
+    assert ajax["parameters"]["clickDefaultElems"] is False
+    assert ajax["parameters"]["elements"] == ["a"]
+    assert "spiderClient" not in jobs
+    assert jobs.index("requestor") < jobs.index("activeScan")
+    rule = next(job for job in plan["jobs"] if job["type"] == "replacer")["rules"][0]
+    assert re.match(rule["url"], "http://example.test:5173/dashboard")
+    assert re.match(rule["url"], "https://third-party.test/")
+    assert not re.match(rule["url"], "http://example.test:5001/me")
+    assert rule["matchString"] == "Authorization" and rule["replacementString"] == ""
+    assert plan["env"]["parameters"]["failOnWarning"] is True
+
+
+def test_zap_phase_durations_excludes_log_data():
+    result = _zap_phase_durations("Job spiderClient finished, time taken: 00:00:22\n"
+                                  "Job activeScan finished, time taken: 00:01:03\n"
+                                  "secret: fixture-token\nJob unknown finished, time taken: 00:00:05")
+    assert result == {"spiderClient": 22, "activeScan": 63}
+
+
+def test_ajax_addon_check_fails_closed_without_real_addon(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Client Side Integration\tclient\t1.0\n"))
+    with pytest.raises(ScannerError, match="chưa có AJAX Spider"):
+        _ensure_zap_ajax_spider("image")
+    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Ajax Spider\tspiderAjax\tv23.33.0\n"))
+    _ensure_zap_ajax_spider("image")
+
+
+@pytest.mark.parametrize("value", ["http://example.test/api", "http://example.test/?x=1",
+                                  "http://user:password@example.test", "http://example.test/#fragment"])
+def test_extra_origin_rejects_paths_queries_and_credentials(value):
+    with pytest.raises(ScannerError):
+        validate_dast_extra_origin(value)
+
+
+def test_extra_origin_api_jwt_rejected_before_zap(monkeypatch):
+    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
+    with pytest.raises(ScannerError, match="Origin bổ sung"):
+        from pipeline import run_zap_scan
+        run_zap_scan("http://localhost:5173", target_type="auto", extra_origin="http://localhost:5001",
+                     auth={"mode": "api_jwt"})
+
+
+def test_browser_scan_rejects_verify_url_outside_all_authorized_origins(monkeypatch):
+    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
+    with pytest.raises(ScannerError, match="phạm vi"):
+        from pipeline import run_zap_scan
+        run_zap_scan("http://localhost:5173", target_type="auto", extra_origin="http://localhost:5001",
+                     auth={"mode": "browser", "verify_url": "http://outside.test/me"})
+
+
+def test_openapi_probe_rejects_external_references_and_logout():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def do_GET(self):
+            if self.path == "/page":
+                body = b'<html><div id="root"></div><script src="/app.js"></script></html>'
+                self.send_response(200); self.send_header("Content-Type", "text/html")
+                self.end_headers(); self.wfile.write(body); return
+            document = {"openapi": "3.0.0", "paths": {"/books": {}, "/logout": {}}}
+            if self.path == "/unsafe":
+                document["paths"]["/books"] = {"$ref": "http://outside.example/spec.json"}
+            body = json.dumps(document).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.end_headers(); self.wfile.write(body)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        def probe(path):
+            result = subprocess.run([sys.executable, "-c", _OPENAPI_PROBE], input=json.dumps([base + path]),
+                                    text=True, capture_output=True, timeout=10, check=True)
+            return json.loads(result.stdout)
+        assert probe("/unsafe") == {}
+        assert list(probe("/safe")["document"]["paths"]) == ["/books"]
+        preflight = subprocess.run([sys.executable, "-c", _PROBE], input=json.dumps({"target": base + "/page"}),
+                                   text=True, capture_output=True, timeout=10, check=True)
+        assert json.loads(preflight.stdout)["target"]["client_spider_hint"] is True
+    finally:
+        server.shutdown(); server.server_close(); thread.join(timeout=5)
+
+
+def test_fingerprint_ignores_query_values_but_not_method_or_parameter():
+    def item(url, method="GET", param="id"):
+        return {"tool": "zap", "file_path": url, "rule_id": "123", "raw": {"instance": {"method": method, "param": param}}}
+    assert _finding_fingerprint(item("https://example.test/a?id=one")) == _finding_fingerprint(item("https://example.test/a?id=two"))
+    assert _finding_fingerprint(item("https://example.test/a?id=one")) != _finding_fingerprint(item("https://example.test/a?id=one", "POST"))
+    assert _finding_fingerprint(item("https://example.test/a?id=one")) != _finding_fingerprint(item("https://example.test/a?id=one", param="name"))
+
+
+def test_redaction_keeps_json_valid_even_for_special_character_passwords():
+    result = _redact_dast_payload({"evidence": 'password=quote"and\\slash'}, ('quote"and\\slash',))
+    assert json.loads(json.dumps(result))["evidence"] == "password=[REDACTED]"
+
+
+def test_dast_evidence_redacts_opaque_tokens_and_cookie_headers():
+    raw = {"request": "GET / HTTP/1.1\r\nAuthorization: Bearer opaque-secret\r\nCookie: session=secret\r\nHost: example.test",
+           "response": "Set-Cookie: session=other-secret; HttpOnly\r\nContent-Type: text/html",
+           "headers": {"Authorization": "Basic abc123", "X-Api-Key": "opaque-key"},
+           "body": {"accessToken": "non-jwt-secret", "refresh_token": "refresh-secret"},
+           "url": "https://example.test/a?token=opaque-token&x=1",
+           "body_text": '{"data":{"accessToken":"nested-secret"}}'}
+    rendered = json.dumps(_redact_dast_payload(raw, ()))
+    for secret in ("opaque-secret", "session=secret", "other-secret", "abc123", "opaque-key", "non-jwt-secret", "refresh-secret", "opaque-token", "nested-secret"):
+        assert secret not in rendered
+    assert "Host: example.test" in rendered
+
+
+@pytest.mark.parametrize("target", ["http://user:secret@example.test", "http://169.254.169.254", "http://localhost:notaport"])
+def test_invalid_or_metadata_target_is_rejected(target):
+    with pytest.raises(ScannerError):
+        validate_dast_target(target)
+
+
+def test_worker_rejects_missing_authorization():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused", dast_enabled=1, dast_authorized=0, dast_target_url="http://localhost:8000")
+    session.add(project); session.commit()
+    with pytest.raises(ScannerError, match="quyền kiểm thử"):
+        run_full_scan(session, project, scan_scope="dast")
+
+
+def test_schema_migration_preserves_existing_history_without_granting_consent():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)"))
+        conn.execute(text("CREATE TABLE scan_runs (id INTEGER PRIMARY KEY, project_id INTEGER)"))
+        conn.execute(text("INSERT INTO projects (id, name) VALUES (1, 'existing')"))
+        conn.execute(text("INSERT INTO scan_runs (id, project_id) VALUES (5, 1)"))
+    migrate_schema(engine)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT name, dast_authorized FROM projects WHERE id=1")).one() == ("existing", 0)
+        assert conn.execute(text("SELECT project_id, dast_target_snapshot FROM scan_runs WHERE id=5")).one() == (1, None)
+
+
+def test_auto_scan_stops_if_login_was_not_verified(monkeypatch):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused", dast_enabled=1,
+                      dast_authorized=1, dast_target_url="http://localhost:8000", dast_target_type="auto",
+                      dast_auth_enabled=1, dast_auth_username_enc="test-user", dast_auth_password_enc="test-password",
+                      dast_auth_login_url="http://localhost:8000/login", dast_auth_verify_url="http://localhost:8000/me")
+    session.add(project); session.commit()
+    monkeypatch.setattr("pipeline.decrypt_secret", lambda value: value)
+    monkeypatch.setattr("pipeline.run_dast_preflight", lambda *_args, **_kwargs: {
+        "checks": {"target": {"reachable": True}, "login": {"reachable": True}}, "auth_status": "unverified",
+        "auth_diagnostic": {"verified": False, "reason": "authenticated_http_status", "http_status": 401}})
+    monkeypatch.setattr("pipeline.run_zap_scan", lambda *_args, **_kwargs: pytest.fail("unverified login must stop scan"))
+    run = run_full_scan(session, project, scan_scope="dast")
+    assert run.status == "failed"
+    assert "Chưa xác minh được đăng nhập" in run.error_message
+    assert json.loads(run.dast_preflight_json)["auth_diagnostic"]["http_status"] == 401
+    assert "test-password" not in run.dast_preflight_json
+
+
+def test_missing_dast_finding_is_not_automatically_fixed():
+    from datetime import timedelta
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    previous = ScanRun(project_id=project.id, status="completed", scan_scope="dast", scan_profile="active")
+    session.add(previous); session.flush()
+    session.add(Finding(scan_run_id=previous.id, tool="zap", severity="medium", title="example", fingerprint="one"))
+    session.flush()
+    latest = ScanRun(project_id=project.id, status="completed", scan_scope="dast", scan_profile="active")
+    session.add(latest); session.flush()
+    latest.created_at = previous.created_at + timedelta(seconds=1)
+    session.commit()
+    assert diff_latest_two_runs(session, project.id, "dast", "active")["fixed"] == []
+
+
+def test_dast_diff_does_not_compare_different_targets():
+    from datetime import timedelta
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    previous = ScanRun(project_id=project.id, status="completed", scan_scope="dast", scan_profile="active",
+                       dast_target_snapshot="http://localhost:8000", dast_target_type="auto")
+    session.add(previous); session.flush()
+    latest = ScanRun(project_id=project.id, status="completed", scan_scope="dast", scan_profile="active",
+                     dast_target_snapshot="http://localhost:9000", dast_target_type="auto")
+    session.add(latest); session.flush()
+    latest.created_at = previous.created_at + timedelta(seconds=1)
+    session.commit()
+    assert diff_latest_two_runs(session, project.id, "dast", "active")["comparison_unavailable"] is True
