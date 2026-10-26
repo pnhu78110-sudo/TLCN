@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% set active = 'scan_detail' %}
+{% block content %}
+<link rel="stylesheet" href="{{ url_for('static', filename='scan-detail.css') }}">
+<div class="page-heading scan-detail-heading">
+  <div>
+    <a class="scan-back" href="{{ url_for('overview', project_id=project.id) }}">← Về lịch sử quét</a>
+    <div class="eyebrow">CHI TIẾT LẦN QUÉT #{{ run.display_number }}</div>
+    <h2>{% if run.scan_scope == 'code' %}Kết quả Code Scan{% else %}Kết quả DAST · ZAP{% endif %}</h2>
+    <p>{% if run.scan_scope == 'dast' %}{{ run.scan_profile|capitalize }}{% if run.dast_scan_preset %} · {{ run.dast_scan_preset|capitalize }}{% endif %} · {% endif %}{{ run.created_at|vn_time }} · {{ run|scan_duration }} · {{ run.status }}</p>
+  </div>
+  {% if run.status in ['completed', 'partial', 'stopped'] %}<a class="scan-detail-link" href="{{ url_for('findings_list', project_id=project.id, scope=run.scan_scope, run_id=run.id) }}">Xem bảng finding →</a>{% endif %}
+</div>
+<div class="scan-detail-page">
+  {% include "_scan_run_info.html" %}
+</div>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='scan-detail.js') }}" defer></script>{% endblock %}

@@ -11,6 +11,69 @@ from sqlalchemy import create_engine, text
 from db_migrations import migrate_schema
 from pipeline import _read_discovered_urls, _write_client_spider_plan
 import pipeline
+from dast_coverage import compare_dast_findings, summarize_dast_findings
+
+
+def test_finding_comparison_separates_info_security_and_unknown():
+    def finding(fp, severity):
+        return SimpleNamespace(fingerprint=fp, severity=severity)
+    before = [finding("same", "medium"), finding("gone", "low")]
+    after = [finding("same", "medium"), finding("new-info", "informational"), finding("unknown", None)]
+    assert summarize_dast_findings(after) == {"security": 1, "informational": 1, "unknown": 1}
+    diff = compare_dast_findings(after, before)
+    assert (diff["shared"], diff["added_total"], diff["missing_total"]) == (1, 2, 1)
+    assert diff["added_counts"] == {"security": 0, "informational": 1, "unknown": 1}
+    assert diff["missing_counts"]["security"] == 1
+
+
+def test_automatic_scan_saves_sanitized_config_and_report_version(monkeypatch):
+    monkeypatch.setattr(pipeline, "ensure_docker_available", lambda: None)
+    monkeypatch.setattr(pipeline, "_ensure_zap_ajax_spider", lambda _image: None)
+    monkeypatch.setattr(pipeline, "probe_openapi_spec", lambda *_args: None)
+    def fake_run(command, **kwargs):
+        directory = Path(command[command.index("-v") + 1].rsplit(":/zap/wrk:rw", 1)[0])
+        (directory / "report.json").write_text(json.dumps({"@version": "2.16.1", "site": []}), encoding="utf-8")
+        (directory / "discovered-urls.txt").write_text("http://example.test:5173/\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
+    findings = pipeline.run_zap_scan("http://example.test:5173", profile="active", scan_preset="fast",
+        target_type="auto", extra_origin="http://example.test:5001",
+        auth={"mode": "browser", "login_url": "http://example.test:5173/login",
+              "verify_url": "http://example.test:5001/me", "username": "private-user", "password": "private-pass"})
+    meta = findings.discovery["scan_metadata"]
+    assert meta["zap_version"] == "2.16.1"
+    assert meta["active_budget_minutes"] == 2
+    assert meta["auth_mode"] == "browser"
+    assert meta["active_settings"]["maxRuleDurationInMins"] == 1
+    assert "spiderAjax" in meta["automation_jobs"]
+    assert "activeScan" in meta["automation_jobs"]
+    assert "private-user" not in json.dumps(meta)
+    assert "private-pass" not in json.dumps(meta)
+
+
+def test_complete_zap_report_survives_only_xml_prolog_client_spider_warning(monkeypatch):
+    monkeypatch.setattr(pipeline, "ensure_docker_available", lambda: None)
+
+    def fake_run(command, **kwargs):
+        directory = Path(command[command.index("-v") + 1].rsplit(":/zap/wrk:rw", 1)[0])
+        (directory / "report.json").write_text(json.dumps({"site": []}), encoding="utf-8")
+        (directory / "discovered-urls.txt").write_text("http://example.test/\n", encoding="utf-8")
+        output = "\n".join([
+            "Job spider started",
+            "Job spider finished, time taken: 00:00:00",
+            "Job spiderClient started",
+            "[Fatal Error] :1:1: Content is not allowed in prolog.",
+            "Job spiderClient finished, time taken: 00:00:01",
+            "Job report started",
+            "Job report finished, time taken: 00:00:00",
+        ])
+        return SimpleNamespace(returncode=2, stdout=output, stderr="")
+
+    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
+    findings = pipeline.run_zap_scan("http://example.test", profile="baseline",
+                                     target_type="auto", client_hint=True)
+
+    assert findings.discovery["recoverable_xml_prolog_warnings"] == 1
 
 
 def test_preflight_requires_protected_control_before_claiming_login(monkeypatch):
@@ -111,7 +174,8 @@ def test_openapi_scan_rejects_target_with_partial_path(monkeypatch):
                               api_definition_url="http://localhost:5001/openapi.json")
 
 
-@pytest.mark.parametrize("mode,verifier", [("form", "_verify_form_login"), ("api_jwt", "_verify_api_login")])
+@pytest.mark.parametrize("mode,verifier", [("form", "_verify_form_login"), ("api_jwt", "_verify_api_login"),
+                                            ("oauth2_password", "_verify_api_login")])
 def test_preflight_form_and_api_need_protected_control(monkeypatch, mode, verifier):
     monkeypatch.setattr(pipeline, "ensure_docker_available", lambda: None)
     calls = []

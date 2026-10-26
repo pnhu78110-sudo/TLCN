@@ -34,6 +34,63 @@ def osv_severity(package):
     return "unknown"  # CVSS 0 is None, not Low; project has no None category.
 
 
+def normalized_scanner_severity(tool, raw):
+    """Return SentriAI's canonical severity from one scanner result.
+
+    ``None`` means the stored JSON does not have the minimum shape expected
+    from that scanner. ``unknown`` is different: the scanner evidence exists,
+    but its original severity cannot be mapped safely.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+    if tool == "bandit":
+        value = raw.get("issue_severity")
+        if not isinstance(value, str):
+            return None
+        return {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}.get(value.upper(), "unknown")
+    if tool == "semgrep":
+        extra = raw.get("extra")
+        value = extra.get("severity") if isinstance(extra, dict) else None
+        if not isinstance(value, str):
+            return None
+        # Semgrep supports current severity names and the older compatible
+        # ERROR/WARNING/INFO aliases. Preserve CRITICAL; none of these are CVSS.
+        return {"CRITICAL": "critical", "HIGH": "high", "ERROR": "high",
+                "MEDIUM": "medium", "WARNING": "medium", "LOW": "low",
+                "INFO": "low"}.get(value.upper(), "unknown")
+    if tool == "zap":
+        alert = raw.get("alert")
+        if not isinstance(alert, dict) or "riskcode" not in alert:
+            return None
+        return {"3": "high", "2": "medium", "1": "low", "0": "informational"}.get(
+            str(alert.get("riskcode")), "unknown")
+    if tool == "osv-scanner":
+        if not isinstance(raw.get("groups"), list):
+            return None
+        return osv_severity(raw)
+    return None
+
+
+def scanner_evidence_state(finding, raw=None):
+    """Check stored severity against its persisted scanner JSON evidence.
+
+    This checks SentriAI's presentation pipeline, not a cryptographic
+    attestation of the external scanner binary.
+    """
+    if raw is None:
+        try:
+            raw = json.loads(finding.raw_output or "{}")
+        except (TypeError, ValueError):
+            raw = {}
+    expected = normalized_scanner_severity(getattr(finding, "tool", None), raw)
+    stored = getattr(finding, "severity", None)
+    return {
+        "source_present": expected is not None,
+        "expected": expected,
+        "severity_consistent": expected is not None and stored == expected,
+    }
+
+
 def severity_evidence(finding):
     try:
         raw = json.loads(finding.raw_output or "{}")
@@ -44,6 +101,10 @@ def severity_evidence(finding):
     result = {"original": "Không có dữ liệu", "reason": "Chưa đủ dữ liệu để giải thích mức gốc.",
               "reference": None, "confidence": None, "cwe": None, "vectors": [],
               "verification": "Chưa tự động xác minh khai thác hoặc liên kết SAST–DAST."}
+    state = scanner_evidence_state(finding, raw)
+    result.update(source_present=state["source_present"],
+                  severity_consistent=state["severity_consistent"],
+                  expected_severity=state["expected"])
     if finding.tool == "bandit":
         issue_cwe = raw.get("issue_cwe") if isinstance(raw.get("issue_cwe"), dict) else {}
         result.update(original=raw.get("issue_severity") or "Không có dữ liệu",
@@ -56,7 +117,7 @@ def severity_evidence(finding):
         metadata = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
         result.update(original=extra.get("severity") or "Không có dữ liệu",
                       cwe=metadata.get("cwe"),
-                      reason="Quy ước SentriAI: ERROR → High, WARNING → Medium, INFO → Low; không phải điểm CVSS.",
+                      reason="Severity do rule Semgrep trả về: CRITICAL → Critical; HIGH hoặc ERROR → High; MEDIUM hoặc WARNING → Medium; LOW hoặc INFO → Low. ERROR/WARNING/INFO là nhãn tương thích cũ do Semgrep quy định; không phải điểm CVSS.",
                       reference="https://semgrep.dev/docs/writing-rules/rule-syntax")
     elif finding.tool == "zap":
         alert = raw.get("alert") if isinstance(raw.get("alert"), dict) else {}
@@ -70,7 +131,7 @@ def severity_evidence(finding):
         if scores:
             score, ids = max(scores, key=lambda item: item[0])
             result.update(original=f"max_severity {score:g}",
-                          reason=f"Điểm tối đa do OSV trả về: {score:g}; nhóm ID: {', '.join(ids) if ids else 'không được cung cấp'}. Quy ước: 9–10 Critical, 7–<9 High, 4–<7 Medium, >0–<4 Low; 0 hoặc thiếu điểm là chưa xác định. Cần đối chiếu phiên bản/vector CVSS trong nguồn; không suy ra điểm cho từng CVE.")
+                          reason=f"Điểm tối đa do OSV trả về: {score:g}; nhóm ID: {', '.join(ids) if ids else 'không được cung cấp'}. Theo thang CVSS v3.1 (Bảng 14): 9–10 Critical, 7–<9 High, 4–<7 Medium, >0–<4 Low; 0 hoặc thiếu điểm là chưa xác định. Cần đối chiếu phiên bản/vector CVSS trong nguồn; không suy ra điểm cho từng CVE.")
             vulnerabilities = raw.get("vulnerabilities") if isinstance(raw.get("vulnerabilities"), list) else []
             for vulnerability in vulnerabilities:
                 if not isinstance(vulnerability, dict) or vulnerability.get("id") not in ids:
@@ -86,15 +147,13 @@ def severity_evidence(finding):
         else:
             result.update(reason="OSV không cung cấp max_severity hợp lệ; không thể suy ra Low hay CVSS. Lần quét cũ có thể đã lưu nhãn Low; cần quét lại để cập nhật.")
         result["reference"] = "https://google.github.io/osv-scanner/output/"
-    expected = None
-    if finding.tool == "osv-scanner":
-        expected = osv_severity(raw)
-    elif finding.tool == "bandit":
-        expected = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}.get(raw.get("issue_severity"))
-    elif finding.tool == "semgrep":
-        expected = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}.get((raw.get("extra") or {}).get("severity")) if isinstance(raw.get("extra"), dict) else None
-    elif finding.tool == "zap":
-        expected = {"3": "high", "2": "medium", "1": "low", "0": "informational"}.get(str((raw.get("alert") or {}).get("riskcode"))) if isinstance(raw.get("alert"), dict) else None
+    expected = state["expected"]
+    if not state["source_present"]:
+        result["verification"] = "Thiếu hoặc sai cấu trúc raw output của scanner; bản ghi không được dùng cho số liệu tổng hợp."
+    elif not state["severity_consistent"]:
+        result["verification"] = "Mức lưu không khớp mức tái tính từ raw output; bản ghi không được dùng cho số liệu tổng hợp."
+    else:
+        result["verification"] = "Mức lưu được tái tính khớp raw output của scanner; chưa tự động xác minh khả năng khai thác."
     if expected and getattr(finding, "severity", None) and finding.severity != expected:
         result["reason"] += f" Mức đang lưu khác quy tắc hiện tại ({expected}); kết quả cũ chưa tự thay đổi."
     return result

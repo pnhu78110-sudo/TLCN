@@ -9,9 +9,10 @@ import pytest
 
 from dast_preflight import _OPENAPI_PROBE
 from route_inventory import collect_route_candidates, compare_routes, rank_route_guidance
-from scan_inventory import build_inventory, scanner_evidence
-from severity_evidence import osv_severity, severity_evidence
-from pipeline import _zap_openapi_import_summary
+from scan_inventory import build_inventory, scanner_evidence, initial_repository_count
+from severity_evidence import normalized_scanner_severity, osv_severity, severity_evidence, scanner_evidence_state
+from pipeline import (_zap_openapi_import_summary, ScannerError, _scanner_result_list,
+                      run_bandit, run_osv_scanner, run_semgrep)
 
 
 @pytest.mark.parametrize("score,expected", [(None, "unknown"), (0, "unknown"), (3.9, "low"),
@@ -32,6 +33,73 @@ def test_osv_vectors_are_attributed_only_to_ids_in_max_score_group():
     assert "GHSA-b" not in grade["vectors"][0]
 
 
+def test_semgrep_critical_is_preserved_from_raw_scanner_output(tmp_path, monkeypatch):
+    source = tmp_path / "app.py"
+    source.write_text("print('test')", encoding="utf-8")
+    raw = {"results": [{"path": str(source), "check_id": "demo.rule", "start": {"line": 1},
+                         "extra": {"severity": "CRITICAL", "message": "demo"}}]}
+    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: raw)
+    findings = run_semgrep(str(tmp_path))
+    assert findings[0]["severity"] == "critical"
+    persisted = SimpleNamespace(tool="semgrep", severity="critical", raw_output=json.dumps(findings[0]["raw"]))
+    assert scanner_evidence_state(persisted)["severity_consistent"]
+
+
+def test_bandit_skips_non_python_repository_without_running_the_binary(tmp_path, monkeypatch):
+    (tmp_path / "index.php").write_text("<?php echo 'hello';", encoding="utf-8")
+    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Bandit must not run"))
+    findings = run_bandit(str(tmp_path), [str(tmp_path)], [])
+    assert findings == []
+    assert findings.not_applicable is True
+    assert "Python" in findings.note
+
+
+def test_semgrep_skips_repository_without_recognised_source_without_running_the_binary(tmp_path, monkeypatch):
+    (tmp_path / "README.md").write_text("documentation only", encoding="utf-8")
+    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Semgrep must not run"))
+    findings = run_semgrep(str(tmp_path), [str(tmp_path)], [])
+    assert findings == []
+    assert findings.not_applicable is True
+    assert "Semgrep" in findings.note
+
+
+def test_osv_runs_from_clone_and_marks_missing_dependency_source_not_applicable(tmp_path, monkeypatch):
+    seen = {}
+
+    def no_package_source(command, tool_name, timeout, *, cwd=None):
+        seen.update({"command": command, "tool_name": tool_name, "timeout": timeout, "cwd": cwd})
+        raise ScannerError("OSV-Scanner không tạo dữ liệu JSON (exit code 128): No package sources found")
+
+    monkeypatch.setattr("pipeline._run_json_command", no_package_source)
+    findings = run_osv_scanner(str(tmp_path))
+    assert findings == []
+    assert findings.not_applicable is True
+    assert seen["command"] == ["osv-scanner", "--format", "json", "-r", "."]
+    assert seen["cwd"] == str(tmp_path)
+    assert "manifest" in findings.note
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("CRITICAL", "critical"), ("HIGH", "high"), ("ERROR", "high"),
+    ("MEDIUM", "medium"), ("WARNING", "medium"), ("LOW", "low"), ("INFO", "low"),
+])
+def test_semgrep_current_and_legacy_severity_labels_are_normalized(source, expected):
+    assert normalized_scanner_severity("semgrep", {"extra": {"severity": source}}) == expected
+
+
+def test_missing_or_mismatched_raw_output_is_not_evidence_backed():
+    missing = SimpleNamespace(tool="semgrep", severity="high", raw_output=None)
+    mismatch = SimpleNamespace(tool="semgrep", severity="medium",
+                               raw_output=json.dumps({"extra": {"severity": "ERROR"}}))
+    assert not scanner_evidence_state(missing)["source_present"]
+    assert not scanner_evidence_state(mismatch)["severity_consistent"]
+
+
+def test_malformed_results_json_is_rejected_not_rendered_as_partial_findings():
+    with pytest.raises(ScannerError, match="danh sách results"):
+        _scanner_result_list({"results": {"not": "a-list"}}, "Semgrep")
+
+
 def test_file_inventory_uses_only_reported_evidence(tmp_path):
     (tmp_path / "main.py").write_text("print('hello')", encoding="utf-8")
     (tmp_path / "other.py").write_text("pass", encoding="utf-8")
@@ -44,6 +112,107 @@ def test_file_inventory_uses_only_reported_evidence(tmp_path):
     assert "chưa xác định" in by_path["other.py"]["bandit"]
     assert "excluded" in by_path["other.py"]["semgrep"]
     assert "chưa xác định" in by_path["main.py"]["osv-scanner"]
+
+
+def test_file_inventory_keeps_non_applicable_tool_out_of_unscanned_queue(tmp_path):
+    (tmp_path / "index.php").write_text("<?php", encoding="utf-8")
+    evidence = {"scanned": [], "errors": [], "skipped": {}, "error_details": {},
+                "not_applicable": True, "reason": "Bandit chỉ phân tích mã Python."}
+    inventory = build_inventory(str(tmp_path), {"bandit": evidence}, [str(tmp_path)], [])
+    item = inventory["files"][0]
+    assert item["status"]["bandit"].startswith("không áp dụng:")
+    assert inventory["tool_summaries"]["bandit"] == {
+        "not_applicable": True, "reason": "Bandit chỉ phân tích mã Python.",
+    }
+
+
+def test_file_inventory_retains_tool_errors_with_bounded_redacted_details(tmp_path):
+    (tmp_path / "broken.py").write_text("invalid syntax", encoding="utf-8")
+    bandit = scanner_evidence("bandit", {"errors": [
+        {"filename": "broken.py", "reason": "syntax error at line 2"},
+        {"filename": "broken.py", "reason": "syntax error at line 2"},
+        {"filename": "broken.py", "reason": 'password="my-secret"'},
+        {"filename": "../outside.py", "reason": "not in repository"},
+    ]}, str(tmp_path))
+    semgrep = scanner_evidence("semgrep", {"paths": {"scanned": ["broken.py"]}, "errors": [
+        {"location": {"path": "broken.py"}, "message": "parse error near line 3"},
+        {"path": "broken.py", "short_msg": "x" * 600},
+        {"path": "broken.py", "message": "third error"},
+        {"path": "broken.py", "message": "fourth error"},
+    ]}, str(tmp_path))
+    inventory = build_inventory(str(tmp_path), {"bandit": bandit, "semgrep": semgrep}, [str(tmp_path)], [])
+    item = inventory["files"][0]
+    assert item["status"]["bandit"] == item["status"]["semgrep"] == "lỗi phân tích/đọc"
+    assert item["error_details"]["bandit"][0] == "syntax error at line 2"
+    assert "my-secret" not in json.dumps(item)
+    assert item["error_details"]["semgrep"][0] == "parse error near line 3"
+    assert len(item["error_details"]["semgrep"]) == 3
+    assert len(item["error_details"]["semgrep"][1]) == 501
+    assert "../outside.py" not in bandit["error_details"]
+
+
+def test_file_inventory_does_not_invent_missing_error_details(tmp_path):
+    (tmp_path / "broken.py").write_text("broken", encoding="utf-8")
+    evidence = scanner_evidence("bandit", {"errors": [{"filename": "broken.py"}]}, str(tmp_path))
+    item = build_inventory(str(tmp_path), {"bandit": evidence}, [str(tmp_path)], [])["files"][0]
+    assert item["status"]["bandit"] == "lỗi phân tích/đọc"
+    assert "bandit" not in item["error_details"]
+
+
+def test_sast_scope_summary_separates_default_dirs_from_remaining_files(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("pass", encoding="utf-8")
+    (tmp_path / "src" / "node_modules").mkdir()
+    (tmp_path / "src" / "node_modules" / "dependency.py").write_text("pass", encoding="utf-8")
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "package-lock.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "elsewhere.py").write_text("pass", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("git metadata", encoding="utf-8")
+    osv = scanner_evidence("osv-scanner", {"results": [{"source": {"path": "dist/package-lock.json"}}]}, str(tmp_path))
+    result = build_inventory(str(tmp_path), {"osv-scanner": osv}, [str(tmp_path / "src")], ["node_modules", "dist", ".git", "*.py"])
+    summary = result["sast_scope_summary"]
+    assert result["total"] == 4
+    assert (summary["eligible"], summary["default_excluded"], summary["outside_scope"]) == (1, 2, 1)
+    assert not summary["walk_incomplete"]
+    by_path = {item["path"]: item for item in result["files"]}
+    assert by_path["src/app.py"]["sast_scope_group"] == "eligible"  # Custom globs are not guessed.
+    assert by_path["src/node_modules/dependency.py"]["sast_excluded_dir"] == "node_modules"
+    assert by_path["elsewhere.py"]["sast_scope_group"] == "outside_scope"
+    assert by_path["dist/package-lock.json"]["status"]["osv-scanner"] == "nguồn có finding được OSV ghi nhận"
+
+
+def test_sast_scope_summary_reports_inventory_limits(tmp_path):
+    for name in ["a.py", "b.py", "c.py"]:
+        (tmp_path / name).write_text("pass", encoding="utf-8")
+    limited_list = build_inventory(str(tmp_path), {}, [str(tmp_path)], [], limit=1)
+    assert limited_list["total"] == 3 and len(limited_list["files"]) == 1
+    assert limited_list["truncated"] and not limited_list["sast_scope_summary"]["walk_incomplete"]
+    limited_walk = build_inventory(str(tmp_path), {}, [str(tmp_path)], [], max_files=2)
+    assert limited_walk["total"] == 2 and limited_walk["sast_scope_summary"]["walk_incomplete"]
+
+
+def test_initial_file_count_includes_files_before_sast_exclusions(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("pass", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "dependency.js").write_text("", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("metadata", encoding="utf-8")
+    initial = initial_repository_count(str(tmp_path))
+    assert initial == {"total": 2, "incomplete": False, "walk_error_count": 0}
+    (tmp_path / "created_during_scan.py").write_text("pass", encoding="utf-8")
+    after = build_inventory(str(tmp_path), {}, [str(tmp_path / "src")], ["node_modules"])
+    assert initial["total"] == 2 and after["total"] == 3
+    assert initial_repository_count(str(tmp_path), max_files=1)["incomplete"]
+
+
+def test_initial_count_flags_unreadable_directory(tmp_path, monkeypatch):
+    def failed_walk(_root, followlinks, onerror):
+        onerror(PermissionError("unreadable"))
+        return iter([])
+    monkeypatch.setattr("scan_inventory.os.walk", failed_walk)
+    assert initial_repository_count(str(tmp_path)) == {"total": 0, "incomplete": True, "walk_error_count": 1}
 
 
 def test_route_candidates_and_observation_are_not_scan_proof(tmp_path):

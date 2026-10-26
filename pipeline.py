@@ -4,22 +4,34 @@ import shutil
 import subprocess
 import tempfile
 import hashlib
+import fnmatch
 import ipaddress
 import re
 import shlex
 import time
+import signal
+import uuid
+from contextvars import ContextVar
 import xml.etree.ElementTree as ET
 import requests
 from urllib.parse import quote_plus, urlparse, urlsplit, urlunsplit, parse_qsl, unquote
 from datetime import datetime, timezone, timedelta
 
-from models import ScanRun, ScanToolRun, Finding
+from models import ScanRun, ScanToolRun, Finding, DastEndpointInventory
 from code_context import extract_snippet
 from secrets_store import decrypt_secret
 from dast_preflight import probe_docker_urls, probe_openapi_spec
+from dast_config import zap_docker_image
 from route_inventory import collect_route_candidates
-from severity_evidence import osv_severity
-from scan_inventory import ScannerFindings, scanner_evidence, build_inventory
+from architecture_analysis import analyze_web_architecture
+from runtime_readiness import analyze_runtime_readiness
+from dast_runtime import docker_runtime_status, ensure_zap_image_available
+from dast_endpoint_inventory import (
+    endpoint_inventory_summary, entries_from_discovery, openapi_route_metadata, replace_code_route_entries,
+    scope_key as dast_inventory_scope_key, upsert_endpoint_entries,
+)
+from severity_evidence import normalized_scanner_severity, scanner_evidence_state
+from scan_inventory import ScannerFindings, scanner_evidence, build_inventory, initial_repository_count
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +78,185 @@ class ScannerError(RuntimeError):
     """A scanner could not produce trustworthy JSON output."""
 
 
+class ScanStopped(Exception):
+    """The user requested a stop; the current tool did not produce a report."""
+
+
+class ScanStopUnconfirmed(ScannerError):
+    """The scanner or its process tree could not be confirmed stopped."""
+
+
+_scan_stop_check = ContextVar("sentriai_scan_stop_check", default=None)
+
+
+def _run_interruptible(command, *, timeout, env=None, on_stop=None, cwd=None):
+    """Run a scanner with cooperative DB-backed stop checks.
+
+    Without a stop context retain subprocess.run compatibility for direct callers.
+    on_stop must only return true after the owned Docker container has stopped.
+    """
+    check = _scan_stop_check.get()
+    if check is None:
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, env=env, cwd=cwd), False
+    if check():
+        raise ScanStopped()
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", errors="replace", env=env,
+                               cwd=cwd, start_new_session=(os.name != "nt"))
+    job = _windows_scanner_job(process) if os.name == "nt" and not on_stop else None
+    deadline = time.monotonic() + timeout
+    stop_attempted = False
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.75, max(0.01, deadline - time.monotonic())))
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr), stop_attempted
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    if on_stop:
+                        if not on_stop(False):
+                            # Killing the CLI alone does not stop a Docker container.
+                            # Do not report this situation as a successful stop.
+                            process.kill()
+                            process.communicate()
+                            name = command[command.index("--name") + 1] if "--name" in command else "ZAP"
+                            raise ScanStopUnconfirmed(
+                                f"Docker không xác nhận đã dừng container {name}; container có thể vẫn chạy. "
+                                "Kiểm tra Docker Desktop và dừng đúng container này trước khi quét lại.")
+                    else:
+                        if not _terminate_scanner(process, job):
+                            process.kill()
+                            process.wait(timeout=5)
+                            raise ScanStopUnconfirmed(
+                                "Không xác nhận được toàn bộ tiến trình công cụ đã dừng; "
+                                "tiến trình con có thể vẫn chạy. Hãy kiểm tra trước khi quét lại.")
+                    try:
+                        process.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if not stop_attempted and check():
+                    if on_stop:
+                        # If Docker cannot stop the named container, keep waiting;
+                        # never claim it stopped while active requests may continue.
+                        if on_stop(True):
+                            stop_attempted = True
+                    elif _terminate_scanner(process, job):
+                        try:
+                            process.communicate(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            raise ScanStopUnconfirmed(
+                                "Không xác nhận được toàn bộ tiến trình công cụ đã dừng; "
+                                "tiến trình con có thể vẫn chạy. Hãy kiểm tra trước khi quét lại.")
+                        raise ScanStopped()
+    finally:
+        if process.poll() is None:
+            if not on_stop:
+                _terminate_scanner(process, job)
+            elif on_stop(False):
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+            else:
+                process.kill()
+                process.communicate()
+                name = command[command.index("--name") + 1] if "--name" in command else "ZAP"
+                raise ScanStopUnconfirmed(
+                    f"Docker không xác nhận đã dừng container {name}; container có thể vẫn chạy. "
+                    "Kiểm tra Docker Desktop và dừng đúng container này trước khi quét lại.")
+        if job is not None:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(job))
+
+
+def _windows_scanner_job(process):
+    """Use a Windows job to stop the scanner and its children as one unit."""
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    handle = kernel.CreateJobObjectW(None, None)
+    if not handle:
+        return None
+    if kernel.AssignProcessToJobObject(handle, int(process._handle)):
+        return handle
+    kernel.CloseHandle(ctypes.c_void_p(handle))
+    return None
+
+
+def _terminate_scanner(process, job=None):
+    """Stop only this scanner process tree, never other jobs."""
+    try:
+        if os.name == "nt":
+            if job is not None:
+                import ctypes
+                if ctypes.windll.kernel32.TerminateJobObject(ctypes.c_void_p(job), 1):
+                    return True
+            if process.poll() is not None:
+                return True
+            result = subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                    capture_output=True, timeout=10)
+            return result.returncode == 0
+        if process.poll() is not None:
+            return True
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return process.poll() is not None
+
+
+_ZAP_STOP_SNAPSHOT_SCRIPT = r'''import json, sys, urllib.request
+key = sys.stdin.read()
+base = "http://127.0.0.1:8090"
+def call(path):
+    request = urllib.request.Request(base + path, headers={"X-ZAP-API-Key": key})
+    with urllib.request.urlopen(request, timeout=3) as response:
+        return response.read()
+for action in ("/JSON/ascan/action/stopAllScans/", "/JSON/spider/action/stopAllScans/",
+               "/JSON/ajaxSpider/action/stop/", "/JSON/clientSpider/action/stop/"):
+    try:
+        call(action)
+    except Exception:
+        pass
+report = json.loads(call("/OTHER/core/other/jsonreport/"))
+if not isinstance(report.get("site"), list):
+    raise ValueError("ZAP report has no site list")
+print(json.dumps(report))
+'''
+
+
+def _stop_zap_container(container_name, api_key, report_path, snapshot=True):
+    """Snapshot only our ZAP, then stop only the uniquely named container."""
+    if snapshot and api_key:
+        try:
+            result = subprocess.run(["docker", "exec", "-i", container_name, "python3", "-c", _ZAP_STOP_SNAPSHOT_SCRIPT],
+                                    input=api_key, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=18)
+            if result.returncode == 0:
+                report = json.loads(result.stdout)
+                if isinstance(report, dict) and isinstance(report.get("site"), list):
+                    with open(report_path, "w", encoding="utf-8") as handle:
+                        json.dump(report, handle, ensure_ascii=False)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            # An early stop can happen before the API starts. Report remains absent.
+            pass
+    try:
+        result = subprocess.run(["docker", "stop", "--time", "5", container_name],
+                                capture_output=True, timeout=15)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     """Read a safe integer tuning value without letting env input break scans."""
     try:
@@ -75,38 +266,25 @@ def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int
 
 
 def ensure_docker_available() -> None:
-    """Fail fast when Docker Desktop's Linux engine is unavailable.
+    """Prepare Docker Desktop and the pinned ZAP image before DAST work.
 
-    Without this preflight a ZAP subprocess can appear to run for several
-    minutes before Docker reports an engine/pipe error, which is confusing for
-    users and leaves a failed scan with no useful diagnosis.
+    The first run may need to download ZAP. Do that before short HTTP
+    preflight jobs so Docker's implicit pull cannot consume their timeout.
     """
+    status = docker_runtime_status(force=True, timeout=20)
+    if status["state"] != "ready":
+        raise ScannerError(status["message"])
     try:
-        result = subprocess.run(
-            ["docker", "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+        ensure_zap_image_available(
+            zap_docker_image(), timeout=_bounded_env_int("ZAP_IMAGE_PULL_TIMEOUT", 480, 60, 900),
         )
-    except FileNotFoundError as error:
-        raise ScannerError("Không tìm thấy Docker CLI. Hãy cài và mở Docker Desktop.") from error
-    except subprocess.TimeoutExpired as error:
-        raise ScannerError("Docker Desktop không phản hồi. Hãy restart Docker Desktop rồi thử lại.") from error
-    if result.returncode != 0 or not result.stdout.strip():
-        raise ScannerError(
-            "Docker Desktop Linux Engine chưa sẵn sàng. Hãy restart Docker Desktop, "
-            "sau đó chạy 'docker run --rm hello-world' trước khi quét DAST."
-        )
+    except RuntimeError as error:
+        raise ScannerError(str(error)) from error
 
 
-def _run_json_command(command: list[str], tool_name: str, timeout: int) -> dict:
+def _run_json_command(command: list[str], tool_name: str, timeout: int, *, cwd: str | None = None) -> dict:
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        result, _ = _run_interruptible(command, timeout=timeout, cwd=cwd)
     except FileNotFoundError as error:
         raise ScannerError(f"{tool_name} chưa được cài đặt") from error
     except subprocess.TimeoutExpired as error:
@@ -166,11 +344,102 @@ def _scanner_json_diagnostic(stdout: str | None, stderr: str | None) -> str:
     return _redact_scan_diagnostic(source)[:900]
 
 
+def _scanner_result_list(data, tool_name):
+    """Require the list structure that the individual scanner promises.
+
+    A syntactically valid JSON document is not enough evidence to publish
+    findings. If its result list is malformed, fail that tool instead of
+    constructing a partial, guessed result for the HTML dashboard.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise ScannerError(f"{tool_name} trả JSON không có danh sách results hợp lệ")
+    if any(not isinstance(item, dict) for item in data["results"]):
+        raise ScannerError(f"{tool_name} trả một phần tử results không hợp lệ")
+    return data["results"]
+
+
 DEFAULT_CODE_SCAN_EXCLUDES = "node_modules,dist,build,.git,coverage,.venv,venv"
+
+# These lists only decide whether it is meaningful to invoke a tool. They do
+# not pretend to be a complete language detector and must remain conservative:
+# an unrecognised extension can still be scanned after the list is expanded,
+# but a repository with only images/archives should not fail a Code Scan.
+_PYTHON_SOURCE_EXTENSIONS = frozenset({".py", ".pyi", ".pyw"})
+_SEMGREP_SOURCE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".pyw", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte",
+    ".php", ".phtml", ".java", ".kt", ".kts", ".go", ".rb", ".rs", ".c", ".h", ".cc", ".cpp",
+    ".cxx", ".cs", ".fs", ".fsx", ".vb", ".swift", ".scala", ".sc", ".lua", ".r", ".dart",
+    ".ex", ".exs", ".erl", ".hrl", ".pl", ".pm", ".sh", ".bash", ".zsh", ".fish", ".sql",
+    ".html", ".htm", ".xml", ".yaml", ".yml", ".json", ".toml", ".tf", ".tfvars",
+})
+_SEMGREP_SOURCE_FILENAMES = frozenset({"dockerfile", "makefile", "gemfile", "rakefile", "procfile"})
 
 
 def _split_scan_paths(value: str | None) -> list[str]:
     return [item.strip().replace("\\", "/") for item in re.split(r"[,\n\r]+", value or "") if item.strip()]
+
+
+def _relative_path_is_excluded(relative_path: str, patterns: list[str] | None) -> bool:
+    """Apply a small, transparent subset of configured exclusion semantics.
+
+    The scanners remain authoritative about their own exclusions. This helper
+    only prevents a preflight applicability check from treating an explicitly
+    excluded source file as evidence that a tool should have run.
+    """
+    path = relative_path.replace("\\", "/").lstrip("./")
+    parts = path.split("/")
+    for raw_pattern in patterns or []:
+        pattern = str(raw_pattern).replace("\\", "/").strip().strip("/")
+        if not pattern:
+            continue
+        if pattern in parts or fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(os.path.basename(path), pattern):
+            return True
+    return False
+
+
+def _has_scannable_source(repo_path: str, scan_targets: list[str] | None, extensions: frozenset[str],
+                          exclude_patterns: list[str] | None = None, filenames: frozenset[str] = frozenset()) -> bool:
+    """Return whether selected, non-excluded text-like source is available.
+
+    This is intentionally a bounded capability check, not a claim a scanner
+    successfully parsed the source. Parse failures are still reported by the
+    scanner as real per-file errors.
+    """
+    root = os.path.realpath(repo_path)
+    targets = scan_targets or [root]
+    for target in targets:
+        target_path = os.path.realpath(target)
+        if not os.path.exists(target_path):
+            continue
+        paths = [target_path] if os.path.isfile(target_path) else (
+            os.path.join(directory, filename)
+            for directory, directories, filenames_in_directory in os.walk(target_path, followlinks=False)
+            for filename in filenames_in_directory
+            if not os.path.islink(os.path.join(directory, filename))
+        )
+        for path in paths:
+            try:
+                relative = os.path.relpath(path, root).replace("\\", "/")
+            except ValueError:
+                continue
+            if relative == ".." or relative.startswith("../") or _relative_path_is_excluded(relative, exclude_patterns):
+                continue
+            basename = os.path.basename(relative).lower()
+            if os.path.splitext(basename)[1] in extensions or basename in filenames:
+                return True
+    return False
+
+
+def _not_applicable(reason: str) -> ScannerFindings:
+    """Create an explicit, non-failing scanner outcome with no invented data."""
+    findings = ScannerFindings()
+    findings.not_applicable = True
+    findings.note = reason
+    findings.evidence = {
+        "scanned": [], "errors": [], "skipped": {}, "error_details": {},
+        "not_applicable": True, "reason": reason,
+    }
+    return findings
 
 
 def resolve_code_scan_scope(repo_path: str, include_value: str | None, exclude_value: str | None) -> tuple[list[str], list[str]]:
@@ -191,6 +460,10 @@ def resolve_code_scan_scope(repo_path: str, include_value: str | None, exclude_v
 
 def run_bandit(repo_path: str, scan_targets: list[str] | None = None,
                exclude_patterns: list[str] | None = None) -> list[dict]:
+    if not _has_scannable_source(repo_path, scan_targets, _PYTHON_SOURCE_EXTENSIONS, exclude_patterns):
+        return _not_applicable(
+            "Không có file Python trong phạm vi Code Scan đã chọn sau khi loại trừ. Bandit chỉ phân tích mã Python."
+        )
     try:
         command = ["bandit", "-r", *(scan_targets or [repo_path]), "-f", "json"]
         if exclude_patterns:
@@ -200,14 +473,16 @@ def run_bandit(repo_path: str, scan_targets: list[str] | None = None,
     except ScannerError:
         raise
 
-    severity_map = {"HIGH": "high", "MEDIUM": "medium", "LOW": "low"}
+    results = _scanner_result_list(data, "Bandit")
     findings = ScannerFindings()
     findings.evidence = scanner_evidence("bandit", data, repo_path)
-    for item in data.get("results", []):
+    for item in results:
+        if not isinstance(item.get("filename"), str):
+            raise ScannerError("Bandit trả finding không có filename hợp lệ")
         rel_path = os.path.relpath(item["filename"], repo_path)
         findings.append({
             "tool": "bandit",
-            "severity": severity_map.get(item.get("issue_severity"), "unknown"),
+            "severity": normalized_scanner_severity("bandit", item) or "unknown",
             "title": item.get("issue_text", "Bandit finding"),
             "file_path": rel_path,
             "line_number": item.get("line_number"),
@@ -219,23 +494,29 @@ def run_bandit(repo_path: str, scan_targets: list[str] | None = None,
 
 def run_semgrep(repo_path: str, scan_targets: list[str] | None = None,
                 exclude_patterns: list[str] | None = None) -> list[dict]:
+    if not _has_scannable_source(repo_path, scan_targets, _SEMGREP_SOURCE_EXTENSIONS,
+                                 exclude_patterns, _SEMGREP_SOURCE_FILENAMES):
+        return _not_applicable(
+            "Không có file mã nguồn hoặc cấu hình thuộc nhóm SentriAI cấu hình cho Semgrep trong phạm vi Code Scan đã chọn."
+        )
     command = ["semgrep", "--config=auto", "--json"]
     for pattern in exclude_patterns or []:
         command.append(f"--exclude={pattern}")
     command.extend(scan_targets or [repo_path])
     data = _run_json_command(command, "Semgrep", 300)
 
-    # Semgrep dùng "ERROR"/"WARNING"/"INFO", không phải Critical/High/Medium/Low
-    # trực tiếp -> quy đổi sang thang chung của hệ thống
-    severity_map = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+    # Semgrep returns rule severity (including CRITICAL in current releases),
+    # not CVSS. Normalize it once for the common SentriAI scale.
+    results = _scanner_result_list(data, "Semgrep")
     findings = ScannerFindings()
     findings.evidence = scanner_evidence("semgrep", data, repo_path)
-    for item in data.get("results", []):
+    for item in results:
+        if not isinstance(item.get("path"), str) or not isinstance(item.get("extra"), dict):
+            raise ScannerError("Semgrep trả finding thiếu path hoặc extra hợp lệ")
         rel_path = os.path.relpath(item["path"], repo_path)
-        sev_raw = item.get("extra", {}).get("severity")
         findings.append({
             "tool": "semgrep",
-            "severity": severity_map.get(sev_raw, "unknown"),
+            "severity": normalized_scanner_severity("semgrep", item) or "unknown",
             "title": item.get("extra", {}).get("message", "Semgrep finding")[:200],
             "file_path": rel_path,
             "line_number": item.get("start", {}).get("line"),
@@ -272,19 +553,38 @@ def _find_dependency_line(source_file: str, package_name: str, package_version: 
 
 
 def run_osv_scanner(repo_path: str) -> list[dict]:
-    data = _run_json_command(["osv-scanner", "--format", "json", "-r", repo_path], "OSV-Scanner", 180)
+    # Run relative to the clone. Passing an absolute Windows path to some OSV
+    # releases can make it traverse the drive root (C:\\) rather than this
+    # repository. The legacy flags are retained for compatibility with the
+    # OSV versions already supported by existing installations.
+    try:
+        data = _run_json_command(["osv-scanner", "--format", "json", "-r", "."],
+                                 "OSV-Scanner", 180, cwd=repo_path)
+    except ScannerError as error:
+        if "no package sources found" not in str(error).lower():
+            raise
+        return _not_applicable(
+            "Không tìm thấy manifest hoặc lockfile dependency mà OSV-Scanner hỗ trợ; không thể kết luận thư viện an toàn."
+        )
 
     findings = ScannerFindings()
     findings.evidence = scanner_evidence("osv-scanner", data, repo_path)
-    for source_entry in data.get("results", []):
-        source_file = source_entry["source"]["path"]
+    for source_entry in _scanner_result_list(data, "OSV-Scanner"):
+        source = source_entry.get("source")
+        packages = source_entry.get("packages")
+        if not isinstance(source, dict) or not isinstance(source.get("path"), str) or not isinstance(packages, list):
+            raise ScannerError("OSV-Scanner trả result thiếu source.path hoặc packages hợp lệ")
+        source_file = source["path"]
         source_path = os.path.relpath(source_file, repo_path)
-        for pkg in source_entry.get("packages", []):
-            pkg_name = pkg["package"]["name"]
-            pkg_version = pkg["package"]["version"]
+        for pkg in packages:
+            package = pkg.get("package") if isinstance(pkg, dict) else None
+            if not isinstance(package, dict) or not isinstance(package.get("name"), str) or not isinstance(package.get("version"), str):
+                raise ScannerError("OSV-Scanner trả package không hợp lệ")
+            pkg_name = package["name"]
+            pkg_version = package["version"]
 
             # Lấy CVSS cao nhất trong các group để quyết định severity
-            severity = osv_severity(pkg)
+            severity = normalized_scanner_severity("osv-scanner", pkg) or "unknown"
 
             vuln_ids = [v.get("id", "") for v in pkg.get("vulnerabilities", [])][:3]
             findings.append({
@@ -308,7 +608,10 @@ def normalize_dast_target(url: str) -> str:
         raise ScannerError("Cổng trong URL DAST không hợp lệ") from error
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname or parsed.username or parsed.password:
         raise ScannerError("DAST Target URL phải là http:// hoặc https:// hợp lệ")
-    if parsed.hostname in {"localhost", "127.0.0.1", "::1"}:
+    # Docker Desktop containers cannot reach the host application through
+    # their own localhost. 0.0.0.0 is also a common (but bind-only) address
+    # copied from a development server; map it to the documented bridge name.
+    if parsed.hostname in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
         host = "host.docker.internal" + (f":{port}" if port is not None else "")
         return urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
     return url
@@ -329,7 +632,7 @@ def validate_dast_target(url: str) -> str:
         address = ipaddress.ip_address(hostname)
     except ValueError:
         return normalized
-    if address.is_loopback and allow_private:
+    if (address.is_loopback or hostname == "0.0.0.0") and allow_private:
         return normalized
     if address.is_link_local or address.is_multicast or address.is_unspecified or address.is_reserved:
         raise ScannerError("Địa chỉ DAST không hợp lệ hoặc thuộc dải hạ tầng bị chặn")
@@ -354,6 +657,196 @@ def _in_any_dast_scope(url, targets):
     return any(_is_dast_url_in_scope(url, target) for target in targets if target)
 
 
+_DAST_SEED_LIMIT = 80
+_DAST_SEED_DANGEROUS_PATH = re.compile(
+    r"(?:^|/)(?:logout|log-out|signout|sign-out|delete|remove|reset|disable)(?:/|$)", re.I)
+_DAST_SEED_STATIC_PATH = re.compile(
+    r"(?:^|/)(?:_+next(?:js)?(?:[._/-]|$)|assets?(?:/|$)|static(?:/|$)|build(?:/|$)|dist(?:/|$))|\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot)$",
+    re.I,
+)
+
+
+def _safe_dast_seed_url(value, targets):
+    """Return a safe, in-scope GET seed URL or ``None``.
+
+    Seeds are only navigation hints from previous observations or static route
+    metadata. They deliberately carry no query string, body, header, token or
+    write method from an old scan.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or
+                parsed.username or parsed.password):
+            return None
+    except ValueError:
+        return None
+    path = parsed.path or "/"
+    # Request summaries intentionally replace dynamic values with ``{value}``
+    # before persisting them. That is safe for display/coverage comparison but
+    # it is not an executable URL: ZAP Automation's requestor rejects URI
+    # templates such as /orders/{value} and exits before writing a report.
+    # Also reject encoded forms so historic discovery data cannot bypass this
+    # guard when it is reused as a seed in a later scan.
+    decoded_path = unquote(path)
+    if any(marker in decoded_path for marker in ("{", "}", "<", ">")):
+        return None
+    if _DAST_SEED_DANGEROUS_PATH.search(path) or _DAST_SEED_STATIC_PATH.search(decoded_path):
+        return None
+    normalized = urlunsplit((parsed.scheme.lower(), parsed.netloc, path, "", ""))
+    return normalized if _in_any_dast_scope(normalized, targets) else None
+
+
+def _bootstrap_dast_endpoint_inventory(session, project_id, target, extra_origin=None,
+                                       repository_generation=1):
+    """Import compatible historic evidence once, for projects created pre-inventory.
+
+    This is a bounded migration at first use. Data recorded for another target
+    is never imported. Later DAST scans write directly to the inventory; each
+    Code Scan replaces static code candidates with its current route list.
+    """
+    if (session.query(DastEndpointInventory.id)
+            .filter_by(project_id=project_id, repository_generation=repository_generation).first()):
+        return
+    historical = (session.query(ScanRun)
+                  .filter(ScanRun.project_id == project_id,
+                          ScanRun.repository_generation == repository_generation,
+                          ScanRun.scan_scope == "dast",
+                          ScanRun.status.in_(["completed", "partial", "stopped"]))
+                  .order_by(ScanRun.created_at.asc()).limit(30).all())
+    for run in historical:
+        try:
+            historic_target = validate_dast_target(run.dast_target_snapshot or "")
+            compatible = (_is_dast_url_in_scope(historic_target, target) and
+                          _is_dast_url_in_scope(target, historic_target))
+            discovery = json.loads(run.dast_discovery_json or "{}")
+        except (ScannerError, TypeError, ValueError):
+            continue
+        if compatible:
+            upsert_endpoint_entries(
+                session, project_id, entries_from_discovery(discovery, target, extra_origin), run.id,
+                repository_generation)
+
+    code_run = (session.query(ScanRun)
+                .filter(ScanRun.project_id == project_id,
+                        ScanRun.repository_generation == repository_generation,
+                        ScanRun.scan_scope == "code",
+                        ScanRun.status.in_(["completed", "partial", "stopped"]))
+                .order_by(ScanRun.created_at.desc()).first())
+    if code_run:
+        try:
+            coverage = json.loads(code_run.code_coverage_json or "{}")
+            replace_code_route_entries(session, project_id, coverage.get("routes", {}), code_run.id,
+                                       repository_generation)
+        except (TypeError, ValueError, AttributeError):
+            pass
+    session.flush()
+
+
+def _dast_seed_guidance(session, project_id, target, extra_origin=None, repository_generation=1):
+    """Build bounded GET seeds from a safe, project-level endpoint inventory.
+
+    Inventory records are hints, not a ZAP session resume or proof of Active
+    Scan. Every run still creates a fresh ZAP session, authenticates again and
+    performs a crawler pass to discover new URLs.
+    """
+    _bootstrap_dast_endpoint_inventory(session, project_id, target, extra_origin, repository_generation)
+    metadata = {
+        "version": 3, "limit": _DAST_SEED_LIMIT, "previous_dast_run_id": None,
+        "code_run_id": None, "from_previous_dast": 0, "from_code_routes": 0,
+        "from_previous_discovered_urls": 0, "from_sast_priority_routes": 0,
+        "skipped_dynamic_code_routes": 0, "from_endpoint_inventory": 0,
+        "inventory_total": 0, "inventory_observed_by_zap": 0,
+        "inventory_code_routes": 0, "architecture_classification": None,
+        "architecture_confidence": None, "architecture_client_spider_hint": False,
+        "note": "Chỉ dùng GET không query/body từ endpoint inventory; không khôi phục phiên hoặc token ZAP cũ.",
+    }
+    latest_code = (session.query(ScanRun)
+                   .filter(ScanRun.project_id == project_id,
+                           ScanRun.repository_generation == repository_generation,
+                           ScanRun.scan_scope == "code",
+                           ScanRun.status.in_(["completed", "partial", "stopped"]))
+                   .order_by(ScanRun.created_at.desc()).first())
+    priority_routes = set()
+    if latest_code:
+        try:
+            coverage = json.loads(latest_code.code_coverage_json or "{}")
+            route_catalog = coverage.get("routes", {})
+            routes = route_catalog.get("items", []) if isinstance(route_catalog, dict) else []
+            architecture = coverage.get("architecture", {})
+            metadata["code_run_id"] = latest_code.id
+            if isinstance(architecture, dict) and architecture.get("classification") in {
+                "traditional_mpa", "spa", "full_stack_hybrid", "spa_separate_backend",
+                "api_service_or_unknown", "unknown",
+            }:
+                metadata["architecture_classification"] = architecture["classification"]
+                metadata["architecture_confidence"] = architecture.get("confidence")
+                metadata["architecture_client_spider_hint"] = bool(architecture.get("client_spider_hint"))
+            finding_files = {finding.file_path.replace("\\", "/") for finding in latest_code.findings
+                             if scanner_evidence_state(finding)["severity_consistent"]
+                             if finding.file_path and finding.tool in {"bandit", "semgrep"}}
+            for route in routes if isinstance(routes, list) else []:
+                if not isinstance(route, dict):
+                    continue
+                method, path = str(route.get("method") or "").upper(), route.get("path")
+                if isinstance(path, str) and route.get("file") in finding_files:
+                    priority_routes.add((method, path))
+                if re.search(r"[:{}<>*]", str(path or "")):
+                    metadata["skipped_dynamic_code_routes"] += 1
+        except (TypeError, ValueError, AttributeError):
+            pass
+
+    target_key, extra_key = dast_inventory_scope_key(target), dast_inventory_scope_key(extra_origin)
+    records = (session.query(DastEndpointInventory)
+               .filter_by(project_id=project_id, repository_generation=repository_generation).all())
+    applicable = []
+    for record in records:
+        origin = None
+        if record.origin_scope == "target" and record.target_key == target_key:
+            origin = target
+        elif record.origin_scope == "extra" and extra_origin and record.target_key == extra_key:
+            origin = extra_origin
+        elif record.origin_scope == "auto":
+            origin = extra_origin if extra_origin and re.match(r"^/api(?:/|$)", record.path, re.I) else target
+        if origin and record.method == "GET" and record.seed_eligible:
+            applicable.append((record, origin))
+
+    applicable.sort(key=lambda item: (
+        0 if item[0].source_dast else 1,
+        0 if (item[0].method, item[0].path) in priority_routes else 1,
+        item[0].path, item[0].method,
+    ))
+    ordered, added_urls = [], set()
+    for record, origin in applicable:
+        if len(ordered) >= _DAST_SEED_LIMIT:
+            break
+        safe = _safe_dast_seed_url(origin.rstrip("/") + record.path, (target, extra_origin))
+        if not safe or safe in added_urls:
+            continue
+        ordered.append(safe)
+        added_urls.add(safe)
+        metadata["from_endpoint_inventory"] += 1
+        if record.source_dast:
+            if record.source_site_tree:
+                metadata["from_previous_discovered_urls"] += 1
+            else:
+                metadata["from_previous_dast"] += 1
+            metadata["previous_dast_run_id"] = max(
+                metadata["previous_dast_run_id"] or 0, record.last_seen_run_id or 0) or None
+        if record.source_code:
+            metadata["from_code_routes"] += 1
+            if (record.method, record.path) in priority_routes:
+                metadata["from_sast_priority_routes"] += 1
+
+    summary = endpoint_inventory_summary(session, project_id, repository_generation)
+    metadata["inventory_total"] = summary["total"]
+    metadata["inventory_observed_by_zap"] = summary["observed_by_zap"]
+    metadata["inventory_code_routes"] = summary["from_code"]
+    metadata["total"] = len(ordered)
+    return {"urls": ordered, "metadata": metadata}
+
+
 def run_dast_preflight(target_url, api_definition_url=None, auth=None, extra_origin=None):
     """Check explicitly supplied URLs only; do not guess paths or follow redirects."""
     ensure_docker_available()
@@ -375,7 +868,9 @@ def run_dast_preflight(target_url, api_definition_url=None, auth=None, extra_ori
     try:
         checks = probe_docker_urls(urls)
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
-        raise ScannerError("Không thể kiểm tra kết nối trong Docker/ZAP. Kiểm tra Docker và image ZAP.") from error
+        detail = str(error).strip()
+        message = "Không thể kiểm tra kết nối trong Docker/ZAP. Kiểm tra ứng dụng và mạng Docker."
+        raise ScannerError(f"{message} {detail}" if detail else message) from error
     # The request uses no credentials: reaching the login page is NOT proof of authentication.
     auth_check_parts = urlsplit(urls.get("auth_check", ""))
     auth_check_snapshot = (urlunsplit((auth_check_parts.scheme, auth_check_parts.netloc,
@@ -388,7 +883,8 @@ def run_dast_preflight(target_url, api_definition_url=None, auth=None, extra_ori
         login = checks.get("login", {})
         if checks["target"].get("reachable") and login.get("reachable"):
             verifier = {"browser": _verify_browser_login, "form": _verify_form_login,
-                        "api_jwt": _verify_api_login}.get(auth.get("mode"))
+                        "api_jwt": _verify_api_login,
+                        "oauth2_password": _verify_api_login}.get(auth.get("mode"))
             verify_auth = dict(auth, extra_origin=extra)
             verification = verifier(urls["target"], urls["login"], urls["auth_check"], verify_auth) if verifier else False
             verified = verification.get("verified", False) if isinstance(verification, dict) else bool(verification)
@@ -409,6 +905,93 @@ def run_dast_preflight(target_url, api_definition_url=None, auth=None, extra_ori
             reason = "anonymous_check_unexpected"
         result["auth_diagnostic"] = {"reason": reason}
     return result
+
+
+# A guided Fast scan can follow a completed scan of the *same* target very
+# shortly afterwards (for example, during a demonstration). Re-running the
+# separate Docker preflight container costs time but adds no discovery. Reuse
+# only a recent successful preflight; the real ZAP plan still re-checks its
+# authenticated request immediately before Active Scan.
+_FAST_PREFLIGHT_REUSE_SECONDS = 30 * 60
+
+
+def _reusable_fast_preflight(session, project_id, target_url, api_definition_url, auth, extra_origin):
+    """Return a compatible recent, successful preflight and source run id.
+
+    This is a performance cache, not an authentication cache. It accepts no
+    failed/unverified preflight and only applies to the same target, optional
+    API URL, login mode/verify URL and authorized extra origin. The new ZAP
+    session still logs in and performs its own verify request before Active.
+    """
+    try:
+        target = validate_dast_target(target_url)
+        api_url = validate_dast_target(api_definition_url) if api_definition_url else None
+        extra = validate_dast_extra_origin(extra_origin)
+        auth_mode = auth.get("mode") if auth else "none"
+        verify_url = validate_dast_target(auth["verify_url"]) if auth and auth.get("verify_url") else None
+    except (ScannerError, KeyError, TypeError):
+        return None
+
+    required_checks = ["target"]
+    if extra:
+        required_checks.append("extra_origin")
+    if api_url:
+        required_checks.append("openapi")
+    if auth and auth.get("login_url"):
+        required_checks.append("login")
+    if verify_url:
+        required_checks.append("auth_check")
+
+    now = datetime.now(timezone.utc)
+    # ``dast_target_snapshot`` deliberately keeps the user-facing value
+    # (usually localhost), while this function compares Docker-reachable
+    # values (host.docker.internal). Normalize historical values in Python
+    # rather than filtering raw DB strings, otherwise a valid local scan can
+    # never reuse its own preflight.
+    candidates = (session.query(ScanRun)
+                  .filter(ScanRun.project_id == project_id, ScanRun.scan_scope == "dast",
+                          ScanRun.status == "completed")
+                  .order_by(ScanRun.finished_at.desc()).limit(12).all())
+    for candidate in candidates:
+        finished = candidate.finished_at
+        if not finished:
+            continue
+        if finished.tzinfo is None:
+            finished = finished.replace(tzinfo=timezone.utc)
+        age = (now - finished).total_seconds()
+        if age < 0 or age > _FAST_PREFLIGHT_REUSE_SECONDS:
+            continue
+        try:
+            candidate_target = validate_dast_target(candidate.dast_target_snapshot or "")
+            candidate_api_url = (validate_dast_target(candidate.dast_api_definition_url)
+                                 if candidate.dast_api_definition_url else None)
+        except ScannerError:
+            continue
+        if candidate_target != target or candidate_api_url != api_url:
+            continue
+        try:
+            preflight = json.loads(candidate.dast_preflight_json or "{}")
+            discovery = json.loads(candidate.dast_discovery_json or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(preflight, dict) or preflight.get("auth_mode") != auth_mode:
+            continue
+        if preflight.get("auth_verify_url") != verify_url:
+            continue
+        checks = preflight.get("checks")
+        if not isinstance(checks, dict) or any(not checks.get(name, {}).get("reachable") for name in required_checks):
+            continue
+        if auth and preflight.get("auth_status") != "preflight_verified":
+            continue
+        if extra:
+            origins = discovery.get("origins") if isinstance(discovery, dict) else None
+            seen_origins = {item.get("origin") for item in origins if isinstance(item, dict)} if isinstance(origins, list) else set()
+            extra_parts = urlsplit(extra)
+            extra_normalized = urlunsplit((extra_parts.scheme, extra_parts.netloc, "", "", ""))
+            if extra_normalized not in seen_origins:
+                continue
+        return preflight, candidate.id
+    return None
 
 
 def _dast_scope_regex(target_url: str) -> str:
@@ -543,20 +1126,31 @@ def _json_value_at_path(payload: object, path: str) -> str:
 
 
 def _get_api_auth_header(auth: dict) -> tuple[str, str]:
-    """Authenticate with a JSON API and return a header for ZAP's replacer.
+    """Authenticate with a token API and return a header for ZAP's replacer.
 
     The credential values are intentionally never persisted or written to scan
     diagnostics.  The request occurs in the worker process, then the token is
     only passed to the short-lived ZAP container command.
+
+    ``api_jwt`` posts JSON credentials. ``oauth2_password`` implements only
+    the OAuth 2.0 Resource Owner Password Credentials token exchange: it posts
+    ``application/x-www-form-urlencoded`` with ``grant_type=password`` and
+    reads a token from JSON. Redirect OAuth, SSO, MFA and external identity
+    providers intentionally remain outside this automatic flow.
     """
+    mode = auth.get("mode", "api_jwt")
+    credentials = {
+        auth["username_field"]: auth["username"],
+        auth["password_field"]: auth["password"],
+    }
+    request_kwargs = {"timeout": 20, "allow_redirects": False}
+    if mode == "oauth2_password":
+        request_kwargs["data"] = {"grant_type": "password", **credentials}
+        request_kwargs["headers"] = {"Accept": "application/json"}
+    else:
+        request_kwargs["json"] = credentials
     try:
-        response = requests.post(
-            auth["login_url"],
-            json={auth["username_field"]: auth["username"],
-                  auth["password_field"]: auth["password"]},
-            timeout=20,
-            allow_redirects=False,
-        )
+        response = requests.post(auth["login_url"], **request_kwargs)
     except requests.RequestException as error:
         raise ScannerError("Không kết nối được Login API; kiểm tra URL, ứng dụng đích và mạng") from error
     if response.status_code in {401, 403}:
@@ -641,6 +1235,9 @@ def _redact_dast_payload(value, secrets):
 DAST_ACTIVE_PRESETS = {
     # These are bounded *budgets*, not promised completion times. Docker/ZAP
     # start-up and a slow target can still add a small amount of overhead.
+    # Demo is intentionally distinct from Fast. Its one-minute Active budget
+    # is the explicit coverage/time trade-off for a live presentation.
+    "demo": {"spider_minutes": 1, "active_minutes": 1, "ajax": False},
     "fast": {"spider_minutes": 1, "active_minutes": 2, "ajax": False},
     "balanced": {"spider_minutes": 1, "active_minutes": 4, "ajax": False},
     "deep": {"spider_minutes": 3, "active_minutes": 8, "ajax": True},
@@ -747,7 +1344,8 @@ def _ensure_zap_ajax_spider(image):
 
 
 def _write_auto_dast_plan(directory, target, spider_minutes, active_minutes, profile,
-                          auth=None, openapi_document=None, client_hint=False, extra_origin=None):
+                          auth=None, openapi_document=None, client_hint=False, extra_origin=None,
+                          seed_urls=None, guided_fast=False):
     """One ZAP session: traditional spider, optional modern spider and scan."""
     path = _write_client_spider_plan(directory, target, spider_minutes, active_minutes,
                                      auth.get("login_url") if auth and auth.get("mode") == "browser" else None,
@@ -764,7 +1362,11 @@ def _write_auto_dast_plan(directory, target, spider_minutes, active_minutes, pro
                 job["parameters"]["user"] = "sentriai-test-user"
     # ZAP's Modern Web App rule is a heuristic, not proof of SPA or coverage.
     client = next(job for job in plan["jobs"] if job["type"] == "spiderClient")
-    client["parameters"]["runOnlyIfModern"] = not (client_hint or (auth and auth.get("mode") == "browser"))
+    # ``runOnlyIfModern`` is not supported by the pinned ZAP Automation
+    # Framework. Decide before writing the plan instead of emitting a warning
+    # and accidentally running a browser crawler for every traditional site.
+    if not (client_hint or (auth and auth.get("mode") == "browser")):
+        plan["jobs"] = [job for job in plan["jobs"] if job is not client]
     if auth and auth.get("mode") == "browser":
         # A traditional spider configured with browser auth can stall or kill
         # the subsequent browser crawl. Use the browser-based crawl directly.
@@ -778,6 +1380,15 @@ def _write_auto_dast_plan(directory, target, spider_minutes, active_minutes, pro
             "browserId": "firefox-headless", "scopeCheck": "Strict", "inScopeOnly": True,
             "clickDefaultElems": False, "elements": ["a"], "randomInputs": False,
             "logoutAvoidance": True}}
+        if guided_fast:
+            # Fast still performs a real browser crawl to discover routes not
+            # present in earlier scans. Bound its state space because safe
+            # request seeds and code/OpenAPI routes already cover known paths.
+            # ZAP exposes maxDuration only in whole minutes, whereas this
+            # state cap lets a small SPA finish sooner when possible.
+            ajax = plan["jobs"][index]["parameters"]
+            ajax.update({"maxCrawlDepth": 3, "maxCrawlStates": 4,
+                         "eventWait": 250, "reloadWait": 250})
         # Ensure the landing page is observed by ZAP's passive scanner even
         # when the authenticated browser crawl does not record that response.
         # This is an ordinary in-scope GET, not a substitute for crawling or
@@ -813,6 +1424,27 @@ def _write_auto_dast_plan(directory, target, spider_minutes, active_minutes, pro
             # discovered messages without forcing a user; it may reduce auth
             # coverage and must never be presented as fully authenticated.
             next(job for job in plan["jobs"] if job["type"] == "activeScan")["parameters"].pop("user", None)
+    if seed_urls:
+        # Requestor adds only safe GET paths into this *new* ZAP session before
+        # crawling. It does not replay bodies/headers or resume prior state.
+        seed_urls = [safe for value in seed_urls
+                     if (safe := _safe_dast_seed_url(value, (target, extra_origin)))][: _DAST_SEED_LIMIT]
+        requestor = {"type": "requestor", "parameters": {},
+                     "requests": [{"url": url, "method": "GET"} for url in seed_urls]}
+        if seed_urls and auth and auth.get("mode") in {"form", "browser"}:
+            requestor["parameters"]["user"] = "sentriai-test-user"
+        if seed_urls:
+            seed_index = next((index for index, job in enumerate(plan["jobs"])
+                               if job["type"] in {"spider", "spiderClient", "spiderAjax"}), 0)
+            plan["jobs"].insert(seed_index, requestor)
+    if guided_fast:
+        # A prior scan already supplied safe starting paths. For a demo-speed
+        # Fast scan, run one appropriate crawler rather than serially paying
+        # for Traditional Spider *and* Client Spider. The first scan, and all
+        # Balanced/Deep scans, retain both discovery paths.
+        crawler_to_keep = "spiderClient" if client_hint else "spider"
+        plan["jobs"] = [job for job in plan["jobs"]
+                        if job["type"] != ("spider" if crawler_to_keep == "spiderClient" else "spiderClient")]
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(plan, handle, ensure_ascii=False, indent=2)
     return path
@@ -859,7 +1491,7 @@ def _verify_browser_login(target, login_url, verify_url, auth):
             env = os.environ.copy()
             env.update({"SENTRIAI_DAST_USERNAME": auth["username"],
                         "SENTRIAI_DAST_PASSWORD": auth["password"]})
-            image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+            image = zap_docker_image()
             result = subprocess.run(["docker", "run", "--rm", "-e", "SENTRIAI_DAST_USERNAME",
                                      "-e", "SENTRIAI_DAST_PASSWORD", "-v", f"{directory}:/zap/wrk:rw",
                                      image, "zap.sh", "-cmd", "-autorun", "/zap/wrk/automation-plan.json"],
@@ -904,7 +1536,7 @@ def _verify_form_login(target, login_url, verify_url, auth):
                 json.dump(plan, handle)
             env = os.environ.copy()
             env.update({"SENTRIAI_DAST_USERNAME": auth["username"], "SENTRIAI_DAST_PASSWORD": auth["password"]})
-            image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+            image = zap_docker_image()
             result = subprocess.run(["docker", "run", "--rm", "-e", "SENTRIAI_DAST_USERNAME",
                 "-e", "SENTRIAI_DAST_PASSWORD", "-v", f"{directory}:/zap/wrk:rw", image,
                 "zap.sh", "-cmd", "-autorun", "/zap/wrk/automation-plan.json"],
@@ -928,7 +1560,7 @@ def _verify_api_login(target, login_url, verify_url, auth):
                 {"url": verify_url, "method": "GET", "responseCode": 200}]}]
             with open(path, "w", encoding="utf-8") as handle:
                 json.dump(plan, handle)
-            image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+            image = zap_docker_image()
             result = subprocess.run(["docker", "run", "--rm", "-v", f"{directory}:/zap/wrk:rw",
                 image, "zap.sh", "-cmd", "-autorun", "/zap/wrk/automation-plan.json",
                 "-configfile", "/zap/wrk/auth-replacer.properties"], capture_output=True, text=True,
@@ -941,6 +1573,33 @@ def _verify_api_login(target, login_url, verify_url, auth):
 class ZapFindings(list):
     """List-compatible results with optional discovery metadata."""
     discovery = None
+
+
+def _recoverable_zap_xml_prolog_warning(output: str) -> int:
+    """Count a very narrow, non-fatal Client Spider parser warning.
+
+    Some development servers expose JSON or JavaScript under a resource path
+    that ZAP's browser-side XML parser tries to read as XML. ZAP still emits a
+    complete report and marks every crawler job finished, but Automation exits
+    with code 2 when ``failOnError`` is enabled. Treat only that exact output
+    as recoverable; connectivity, authentication, scanner and other job
+    errors remain fatal.
+    """
+    if not isinstance(output, str):
+        return 0
+    fatal = [line.strip() for line in output.splitlines() if "[Fatal Error]" in line]
+    exact = re.compile(
+        r"^\[Fatal Error\]\s+(?::\d+:\d+|[^:\s]+:\d+:\d+):\s*Content is not allowed in prolog\.$"
+    )
+    if not fatal or not all(exact.fullmatch(line) for line in fatal):
+        return 0
+    if not re.search(r"(?m)^Job report finished, time taken:", output):
+        return 0
+    for job in set(re.findall(r"(?m)^Job ([\w-]+) started\s*$", output)):
+        if job in {"spider", "spiderClient", "spiderAjax", "activeScan", "requestor"} and not re.search(
+                rf"(?m)^Job {re.escape(job)} finished, time taken:", output):
+            return 0
+    return len(fatal)
 
 
 def _zap_phase_durations(output):
@@ -1066,7 +1725,8 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                  scan_preset: str = "balanced", target_type: str = "web",
                  api_definition_url: str | None = None,
                  web_discovery: str = "traditional", client_hint: bool = False,
-                 extra_origin: str | None = None) -> list[dict]:
+                 extra_origin: str | None = None, seed_urls=None,
+                 seed_guidance=None) -> list[dict]:
     """Run a passive baseline or an explicitly authorized active ZAP scan."""
     if profile not in {"baseline", "active"}:
         raise ScannerError("DAST profile không hợp lệ")
@@ -1081,12 +1741,47 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
     if target_type == "web" and web_discovery == "client" and profile != "active":
         raise ScannerError("Client Spider yêu cầu Active Scan")
     if target_type == "web" and web_discovery == "client" and auth and auth.get("mode") == "form":
-        raise ScannerError("Client Spider hiện hỗ trợ không đăng nhập hoặc API JSON / JWT; Form POST dùng Traditional")
+        raise ScannerError("Client Spider hiện hỗ trợ không đăng nhập hoặc token API; Form POST dùng Traditional")
     if auth and auth.get("mode") == "browser" and target_type != "auto" and not (target_type == "web" and web_discovery == "client"):
         raise ScannerError("Đăng nhập trình duyệt chỉ hỗ trợ Web SPA · Client Spider")
     ensure_docker_available()
     target = validate_dast_target(target_url)
     extra = validate_dast_extra_origin(extra_origin)
+    safe_seed_urls = []
+    for candidate in seed_urls or []:
+        safe = _safe_dast_seed_url(candidate, (target, extra))
+        if safe and safe not in safe_seed_urls:
+            safe_seed_urls.append(safe)
+        if len(safe_seed_urls) >= _DAST_SEED_LIMIT:
+            break
+    # An OpenAPI import is already the authoritative endpoint seed. Do not
+    # replace that API-specific flow with generic Web requestor jobs.
+    if target_type == "openapi":
+        safe_seed_urls = []
+    # A guided Fast run keeps one matching crawler.  It still performs fresh
+    # discovery; the bounded GET seeds merely give that crawler a useful
+    # starting point.  Do not enable this for the first scan or OpenAPI scans.
+    guided_fast = bool(
+        profile == "active" and scan_preset in {"demo", "fast"} and safe_seed_urls
+        and target_type != "openapi"
+    )
+    # Keep only the known, numeric facts generated by _dast_seed_guidance.
+    guidance = {key: value for key, value in (seed_guidance or {}).items()
+                if key in {"version", "limit", "previous_dast_run_id", "code_run_id",
+                           "from_previous_dast", "from_previous_discovered_urls",
+                           "from_code_routes", "from_sast_priority_routes",
+                           "skipped_dynamic_code_routes", "from_endpoint_inventory",
+                           "inventory_total", "inventory_observed_by_zap", "inventory_code_routes",
+                           "architecture_classification",
+                           "architecture_confidence", "architecture_client_spider_hint",
+                           "total", "note"}
+                and isinstance(value, (int, str, type(None)))}
+    if guidance:
+        guidance["total"] = len(safe_seed_urls)
+        guidance["guided_fast"] = guided_fast
+        guidance["crawler_strategy"] = (
+            "one_matching_crawler" if guided_fast else "full_discovery"
+        )
     if extra and (target_type != "auto" or (auth and auth.get("mode") != "browser")):
         raise ScannerError("Origin bổ sung hiện chỉ hỗ trợ luồng tự động không đăng nhập hoặc đăng nhập trình duyệt.")
     if auth and auth.get("verify_url"):
@@ -1099,9 +1794,10 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
         raise ScannerError("API Scan cần target là URL gốc gồm scheme, host và port; chọn riêng URL OpenAPI ở ô tài liệu.")
     # The official image name used by current ZAP Docker documentation.  Keep
     # it configurable so an offline lab can pin a known-good local image.
-    zap_image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
-    if target_type == "auto" and auth and auth.get("mode") == "browser":
-        _ensure_zap_ajax_spider(zap_image)
+    zap_image = zap_docker_image()
+    # Browser authentication uses the AJAX Spider. Its actual job completion
+    # is verified from this scan's Automation output below; do not launch a
+    # second, disposable ZAP container merely to list add-ons first.
     scan_script = ("zap-api-scan.py" if target_type == "openapi"
                    else ("zap-full-scan.py" if profile == "active" else "zap-baseline.py"))
     # Active mode uses Ajax Spider for modern SPAs such as OWASP Juice Shop.
@@ -1144,8 +1840,22 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
         timeout = 300 if target_type == "auto" else 180
         spider_minutes = 1
         active_minutes = 1
+    # Keep only operation metadata from a user-authorized API description so
+    # the project inventory can distinguish documented routes from URLs ZAP
+    # actually observed. Do not retain schemas, samples or request bodies.
+    openapi_routes = []
+    if target_type == "openapi":
+        explicit_spec = probe_openapi_spec(target, api_definition)
+        if explicit_spec and isinstance(explicit_spec.get("document"), dict):
+            openapi_routes = openapi_route_metadata(explicit_spec["document"])
+
     with tempfile.TemporaryDirectory(prefix="secpipe_zap_") as report_dir:
         report_path = os.path.join(report_dir, "report.json")
+        stopped_report_path = os.path.join(report_dir, "stopped-report.json")
+        cancellable = _scan_stop_check.get() is not None
+        container_name = "sentriai-zap-" + uuid.uuid4().hex if cancellable else None
+        api_key = uuid.uuid4().hex if cancellable else None
+        container_options = ["--name", container_name] if container_name else []
         auth_options = []
         browser_login_url = None
         form_login = None
@@ -1153,7 +1863,7 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
         docker_env_options = []
         docker_env = os.environ.copy()
         if auth:
-            if auth.get("mode") == "api_jwt":
+            if auth.get("mode") in {"api_jwt", "oauth2_password"}:
                 header_name, header_value = _get_api_auth_header(auth)
                 _write_zap_replacer_config(report_dir, header_name, header_value, target)
                 zap_auth_config = "/zap/wrk/auth-replacer.properties"
@@ -1180,13 +1890,17 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
             config_tokens.extend(["-configfile", zap_auth_config])
         zap_options = ["-z", shlex.join(config_tokens)] if config_tokens else []
         try:
-            use_automation = target_type == "auto" or (target_type == "web" and (web_discovery == "client" or bool(form_login)))
+            use_automation = (target_type == "auto" or bool(safe_seed_urls) or
+                              (target_type == "web" and (web_discovery == "client" or bool(form_login))))
             if use_automation:
-                if target_type == "auto":
+                spec = None
+                if target_type == "auto" or safe_seed_urls:
                     # Importing a spec with a narrower path scope could send
                     # generated operations outside that path. Skip it safely.
                     spec = (probe_openapi_spec(target, api_definition)
-                            if profile == "active" and urlsplit(target).path in {"", "/"} else None)
+                            if target_type == "auto" and profile == "active" and urlsplit(target).path in {"", "/"} else None)
+                    if spec and isinstance(spec.get("document"), dict):
+                        openapi_routes = openapi_route_metadata(spec["document"])
                     prepared_auth = dict(auth) if auth else None
                     if prepared_auth and form_login:
                         prepared_auth["login_url"] = form_login
@@ -1196,7 +1910,8 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                             prepared_auth["verify_url"] = validate_dast_target(prepared_auth["verify_url"])
                     plan_path = _write_auto_dast_plan(report_dir, target, spider_minutes, active_minutes,
                                                        profile, prepared_auth, spec.get("document") if spec else None,
-                                                       client_hint=client_hint, extra_origin=extra)
+                                                       client_hint=client_hint or web_discovery == "client", extra_origin=extra,
+                                                       seed_urls=safe_seed_urls, guided_fast=guided_fast)
                 else:
                     plan_path = _write_client_spider_plan(report_dir, target, spider_minutes, active_minutes, browser_login_url)
                 if form_login and target_type != "auto":
@@ -1217,15 +1932,17 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                         config_args.extend(["-config", config.removeprefix("-config ")])
                 if zap_auth_config:
                     config_args.extend(["-configfile", zap_auth_config])
-                command = ["docker", "run", "--rm", *docker_env_options, "-v", f"{report_dir}:/zap/wrk:rw",
-                           zap_image, "zap.sh", "-cmd", "-autorun", "/zap/wrk/automation-plan.json",
+                api_options = (["-host", "127.0.0.1", "-port", "8090", "-config", f"api.key={api_key}"]
+                               if api_key else [])
+                command = ["docker", "run", "--rm", *container_options, *docker_env_options, "-v", f"{report_dir}:/zap/wrk:rw",
+                           zap_image, "zap.sh", "-cmd", *api_options, "-autorun", "/zap/wrk/automation-plan.json",
                            *config_args]
             else:
                 scan_target = api_definition if target_type != "web" else target
                 # A spec can advertise servers on another host. Explicitly force
                 # its API operations to the user-authorized target origin.
                 api_format_options = ["-f", target_type, "-O", target.rstrip("/")] if target_type != "web" else []
-                command = ["docker", "run", "--rm", "-v", f"{report_dir}:/zap/wrk:rw",
+                command = ["docker", "run", "--rm", *container_options, "-v", f"{report_dir}:/zap/wrk:rw",
                            zap_image, scan_script, "-t", scan_target, *api_format_options,
                             # Packaged ZAP scan scripts already run from
                             # ``/zap/wrk``. Passing an absolute filename makes
@@ -1234,9 +1951,11 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                             # Keep the report name relative to the mounted
                             # working directory instead.
                            "-J", "report.json", "-d", *auth_options, *scan_options, *zap_options]
-            result = subprocess.run(command,
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout, env=docker_env)
+            stop_hook = (lambda snapshot: _stop_zap_container(container_name,
+                api_key if use_automation else None, stopped_report_path, snapshot)) if container_name else None
+            result, was_stopped = _run_interruptible(
+                command, timeout=timeout, env=docker_env, on_stop=stop_hook
+            )
         except subprocess.TimeoutExpired as error:
             raise ScannerError(
                 f"ZAP vượt giới hạn {timeout // 60} phút cho toàn bộ tiến trình; "
@@ -1247,6 +1966,8 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
         # Different ZAP image/script versions occasionally prepend ``zap/wrk``
         # to a relative report name.  Accept only report.json below our own
         # temporary mount; never read an arbitrary path from scanner output.
+        if was_stopped and os.path.isfile(stopped_report_path):
+            report_path = stopped_report_path
         if not os.path.isfile(report_path):
             nested_reports = []
             for root, _directories, files in os.walk(report_dir):
@@ -1255,6 +1976,8 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
             if nested_reports:
                 report_path = nested_reports[0]
         if not os.path.isfile(report_path):
+            if was_stopped:
+                raise ScanStopped("ZAP đã dừng trước khi lấy được báo cáo; không có finding tạm để lưu.")
             # ZAP writes different parts of a packaged scan to stdout and
             # stderr.  Keeping only stderr hid the real Python/ZAP exception
             # behind harmless add-on startup lines.
@@ -1264,6 +1987,8 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                                      ("error", "exception", "failed", "nosuchfile", "traceback"))]
             diagnostic_source = "\n".join(relevant_lines[-12:]) or combined_output
             diagnostic = _redact_scan_diagnostic(diagnostic_source.strip().replace("\n", " ")[-3500:])
+            if api_key:
+                diagnostic = diagnostic.replace(api_key, "[REDACTED]")
             if auth:
                 for secret in (auth.get("username"), auth.get("password"),
                                locals().get("header_value")):
@@ -1285,38 +2010,102 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
             if diagnostic:
                 message += f": {diagnostic}"
             raise ScannerError(message)
+        automation_output = result.stdout + "\n" + result.stderr
+        xml_prolog_warnings = _recoverable_zap_xml_prolog_warning(automation_output)
         # Automation Framework uses a non-zero exit for plan errors. A report
         # file may still exist; do not label that incomplete plan completed.
-        if use_automation and result.returncode:
+        # The one exception is a known Client Spider XML-parser warning where
+        # every started job and the JSON report demonstrably completed.
+        if use_automation and result.returncode and not was_stopped and not xml_prolog_warnings:
             lines = [line for line in (result.stdout + "\n" + result.stderr).splitlines()
                      if any(mark in line.lower() for mark in ("error", "failed", "exception"))]
             diagnostic = _redact_scan_diagnostic(" ".join(lines[-5:])[-1800:])
+            if api_key:
+                diagnostic = diagnostic.replace(api_key, "[REDACTED]")
             if auth:
                 for secret in (auth.get("username"), auth.get("password"), locals().get("header_value")):
                     if secret:
                         diagnostic = diagnostic.replace(secret, "[REDACTED]")
             raise ScannerError(f"ZAP Automation Plan chưa hoàn thành (exit {result.returncode}): {diagnostic}")
+        if browser_login_url and automation_output.strip() and not was_stopped:
+            if not re.search(r"(?im)^Job\s+spiderAjax\s+finished,\s+time taken:", automation_output):
+                raise ScannerError(
+                    "ZAP không xác nhận AJAX Spider đã hoàn thành; đã dừng quét để không thay thế crawler khác hoặc kết luận sai độ phủ."
+                )
         discovery = (_read_discovered_urls(os.path.join(report_dir, "discovered-urls.txt"), target, extra_origin=extra)
                      if use_automation else None)
-        if target_type == "auto" and discovery is not None:
+        if discovery is None and target_type == "openapi" and openapi_routes:
+            discovery = {
+                "total": 0, "urls": [], "truncated": False, "origins": [],
+                "requests": {"total": 0, "items": []}, "strategy": "openapi_document",
+            }
+        if use_automation and discovery is not None:
             discovery["requests"] = _read_discovered_requests(
                 os.path.join(report_dir, "discovered-messages.har"), target, extra_origin=extra)
-            discovery["strategy"] = "automatic"
+            discovery["strategy"] = "automatic" if target_type == "auto" else "guided_web"
             discovery["phase_seconds"] = _zap_phase_durations(result.stdout + "\n" + result.stderr)
+            if xml_prolog_warnings:
+                discovery["recoverable_xml_prolog_warnings"] = xml_prolog_warnings
             discovery["client_policy"] = ("browser_auth_or_hint" if browser_login_url or client_hint else "if_modern_detected")
+            discovery["crawler_strategy"] = (
+                "one_matching_crawler" if guided_fast else "full_discovery"
+            )
             discovery["link_only_ajax"] = bool(browser_login_url)
-            discovery["openapi_import_attempted"] = bool(profile == "active" and spec and spec.get("document"))
+            discovery["ajax_spider_confirmed"] = bool(browser_login_url)
+            discovery["openapi_import_attempted"] = bool(target_type == "auto" and profile == "active" and spec and spec.get("document"))
             discovery["openapi_version"] = spec.get("version") if spec else None
             discovery["openapi_probe_status"] = spec.get("status") if spec else None
+            if guidance:
+                discovery["scan_guidance"] = guidance
             if discovery["openapi_import_attempted"]:
                 discovery["openapi_job"] = _zap_openapi_import_summary(result.stdout + "\n" + result.stderr)
             discovery["verify_before_active"] = bool(profile == "active" and browser_login_url and auth.get("verify_url"))
             discovery["active_replay_without_forced_user"] = bool(profile == "active" and browser_login_url and extra)
+        # An explicit OpenAPI scan does not use the web-automation plan above,
+        # but its validated operation metadata is still useful to distinguish a
+        # documented route from one ZAP actually observed.  It contains no
+        # schemas, examples or request bodies.
+        if discovery is not None and openapi_routes:
+            discovery["openapi_routes"] = openapi_routes
         with open(report_path, encoding="utf-8") as report_file:
             report = json.load(report_file)
+        if discovery is not None:
+            # Record only non-sensitive, configured facts. A finished job or
+            # elapsed budget does not establish per-rule or per-URL coverage.
+            version = report.get("@version")
+            if not isinstance(version, str) or not re.fullmatch(r"[0-9][0-9A-Za-z.+_-]{0,39}", version):
+                version = None
+            jobs = []
+            active_settings = None
+            if use_automation:
+                with open(plan_path, encoding="utf-8") as plan_file:
+                    saved_plan = json.load(plan_file)
+                for job in saved_plan.get("jobs", []):
+                    kind = job.get("type")
+                    if kind in {"spider", "spiderClient", "spiderAjax", "openapi", "requestor",
+                                "export", "passiveScan-wait", "activeScan", "report"}:
+                        jobs.append(kind)
+                    if kind == "activeScan":
+                        params = job.get("parameters", {})
+                        active_settings = {key: params[key] for key in
+                                           ("maxScanDurationInMins", "maxRuleDurationInMins",
+                                            "defaultStrength", "defaultThreshold") if key in params}
+            discovery["scan_metadata"] = {
+                "zap_version": version,
+                "image": _redact_scan_diagnostic(zap_image)[:200],
+                "profile": profile,
+                "preset": scan_preset,
+                "target_type": target_type,
+                "auth_mode": auth.get("mode") if auth else "none",
+                "spider_budget_minutes": spider_minutes,
+                "active_budget_minutes": active_minutes if profile == "active" else None,
+                "automation_jobs": jobs if use_automation else None,
+                "active_settings": active_settings,
+            }
     severity = {"3": "high", "2": "medium", "1": "low", "0": "informational"}
     findings = ZapFindings()
     findings.discovery = discovery
+    findings.stopped = was_stopped
     for site in report.get("site", []):
         for alert in site.get("alerts", []):
             for instance in alert.get("instances", []):
@@ -1378,6 +2167,7 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             project_id=project.id, commit_hash=commit_hash, trigger=trigger,
             created_at=datetime.now(timezone.utc), started_at=datetime.now(timezone.utc), status="running",
             scan_scope=scan_scope, scan_profile=scan_profile,
+            repository_generation=project.repository_generation,
             dast_scan_preset=(project.dast_scan_preset if scan_scope == "dast" else None),
             dast_target_snapshot=(project.dast_target_url if scan_scope == "dast" else None),
             dast_target_type=(project.dast_target_type if scan_scope == "dast" else None),
@@ -1388,10 +2178,21 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
         session.add(scan_run)
         session.commit()
     else:
-        scan_run.status = "running"
-        scan_run.started_at = datetime.now(timezone.utc)
-        scan_run.error_message = None
+        # Claim only queued work. A queued stop can be completed immediately,
+        # and a delayed Celery/thread worker must never restart that scan.
+        claimed = (session.query(ScanRun).filter(ScanRun.id == scan_run.id, ScanRun.status == "queued")
+                   .update({ScanRun.status: "running", ScanRun.started_at: datetime.now(timezone.utc),
+                            ScanRun.error_message: None}, synchronize_session=False))
         session.commit()
+        session.expire(scan_run)
+        if not claimed:
+            return scan_run
+        if scan_run.repository_generation != project.repository_generation:
+            scan_run.status = "failed"
+            scan_run.finished_at = datetime.now(timezone.utc)
+            scan_run.error_message = "Repository đã thay đổi sau khi đưa lượt quét vào hàng đợi; hãy tạo lượt quét mới."
+            session.commit()
+            return scan_run
         if scan_scope == "code":
             try:
                 repo_path = clone_repo(project.repo_url, token=decrypt_secret(project.github_token_enc) or os.environ.get("GITHUB_TOKEN"))
@@ -1404,6 +2205,21 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
 
     try:
         all_raw_findings = []
+        def requested_stop_status():
+            with session.no_autoflush:
+                return session.query(ScanRun.status).filter(ScanRun.id == scan_run.id).scalar()
+
+        def stop_requested():
+            return requested_stop_status() in {"stopping", "cancelling"}
+
+        if stop_requested():
+            cancelling = requested_stop_status() == "cancelling"
+            scan_run.status = "cancelled" if cancelling else "stopped"
+            scan_run.finished_at = datetime.now(timezone.utc)
+            scan_run.error_message = ("Đã hủy trước khi chạy công cụ; không có kết quả được lưu." if cancelling else
+                                      "Đã dừng theo yêu cầu trước khi chạy công cụ; không có finding để lưu.")
+            session.commit()
+            return scan_run
         if scan_scope == "dast":
             if not project.dast_enabled or not project.dast_target_url:
                 raise ScannerError("DAST chưa được bật hoặc chưa có target URL")
@@ -1434,17 +2250,28 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             target_type = (scan_run.dast_target_type or project.dast_target_type or "web")
             api_definition_url = scan_run.dast_api_definition_url or project.dast_api_definition_url
             web_discovery = (scan_run.dast_web_discovery or project.dast_web_discovery or "traditional")
+            try:
+                dast_seed = _dast_seed_guidance(
+                    session, project.id, validate_dast_target(project.dast_target_url),
+                    validate_dast_extra_origin(project.dast_extra_origin), project.repository_generation)
+            except ScannerError:
+                # The normal target validation below remains authoritative.
+                # Historic metadata must never block a new authorized scan.
+                dast_seed = {"urls": [], "metadata": {}}
             scanner_runs = (("zap", lambda: run_zap_scan(
                 project.dast_target_url, scan_profile, dast_auth, scan_preset,
                 target_type, api_definition_url, web_discovery,
-                bool(preflight.get("checks", {}).get("target", {}).get("client_spider_hint")),
-                extra_origin=project.dast_extra_origin)),)
+                bool(preflight.get("checks", {}).get("target", {}).get("client_spider_hint") or
+                     dast_seed["metadata"].get("architecture_client_spider_hint")),
+                extra_origin=project.dast_extra_origin, seed_urls=dast_seed["urls"],
+                seed_guidance=dast_seed["metadata"])),)
         else:
             scan_targets, exclude_patterns = resolve_code_scan_scope(
                 repo_path,
                 scan_run.code_scan_include_paths if scan_run.code_scan_include_paths is not None else project.code_scan_include_paths,
                 scan_run.code_scan_exclude_paths if scan_run.code_scan_exclude_paths is not None else project.code_scan_exclude_paths,
             )
+            initial_file_count = initial_repository_count(repo_path)
             scanner_runs = (
                 ("bandit", lambda: run_bandit(repo_path, scan_targets, exclude_patterns)),
                 ("semgrep", lambda: run_semgrep(repo_path, scan_targets, exclude_patterns)),
@@ -1454,16 +2281,37 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             )
         failures = []
         code_tool_evidence = {}
+        code_routes_for_inventory = None
+        dast_discovery_for_inventory = None
         preflight_seconds = None
+        preflight_reused = False
+        preflight_source_run_id = None
+        stopped = False
+        stop_unconfirmed = False
         for tool_name, scanner in scanner_runs:
+            if stop_requested():
+                stopped = True
+                break
             tool_run = ScanToolRun(scan_run_id=scan_run.id, tool=tool_name, status="running")
             session.add(tool_run)
             session.commit()
+            stop_token = None
             try:
                 if tool_name == "zap":
                     preflight_started = time.monotonic()
-                    preflight = run_dast_preflight(project.dast_target_url, api_definition_url, dast_auth,
-                                                    extra_origin=project.dast_extra_origin)
+                    reuse = None
+                    if (scan_profile == "active" and scan_preset in {"demo", "fast"} and
+                            dast_seed.get("urls")):
+                        reuse = _reusable_fast_preflight(
+                            session, project.id, project.dast_target_url, api_definition_url,
+                            dast_auth, project.dast_extra_origin,
+                        )
+                    if reuse:
+                        preflight, preflight_source_run_id = reuse
+                        preflight_reused = True
+                    else:
+                        preflight = run_dast_preflight(project.dast_target_url, api_definition_url, dast_auth,
+                                                        extra_origin=project.dast_extra_origin)
                     preflight_seconds = round(time.monotonic() - preflight_started, 2)
                     scan_run.dast_preflight_json = json.dumps(preflight, ensure_ascii=False)
                     session.commit()
@@ -1477,30 +2325,65 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
                             )
                     if target_type == "auto" and dast_auth and preflight.get("auth_status") != "preflight_verified":
                         raise ScannerError("Chưa xác minh được đăng nhập. Mở 'Kiểm tra trước khi quét' để xem bước chưa thành công; không thể kết luận chỉ dựa vào thông báo này là sai mật khẩu.")
+                if stop_requested():
+                    raise ScanStopped()
+                stop_token = _scan_stop_check.set(stop_requested)
                 scan_started = time.monotonic()
                 findings = scanner()
                 scan_seconds = round(time.monotonic() - scan_started, 2)
                 if tool_name == "zap" and getattr(findings, "discovery", None) is not None:
                     findings.discovery["preflight_wall_seconds"] = preflight_seconds
+                    findings.discovery["preflight_reused"] = preflight_reused
+                    if preflight_source_run_id is not None:
+                        findings.discovery["preflight_source_run_id"] = preflight_source_run_id
                     findings.discovery["scanner_wall_seconds"] = scan_seconds
                     scan_run.dast_discovery_json = json.dumps(findings.discovery, ensure_ascii=False)
+                    dast_discovery_for_inventory = findings.discovery
                 if scan_scope == "code" and getattr(findings, "evidence", None) is not None:
                     code_tool_evidence[tool_name] = findings.evidence
                 all_raw_findings.extend(findings)
-                tool_run.status = "completed"
+                tool_run.status = ("not_applicable" if getattr(findings, "not_applicable", False) else
+                                   "stopped" if getattr(findings, "stopped", False) else "completed")
+                if tool_run.status == "not_applicable":
+                    # This is an expected capability mismatch, not a scanner
+                    # failure. Keep the precise reason visible per tool.
+                    tool_run.error_message = str(getattr(findings, "note", "Không áp dụng cho repository này."))[:900]
+                if tool_run.status == "stopped":
+                    stopped = True
+                    tool_run.error_message = "Đã dừng; kết quả chỉ phản ánh những cảnh báo ZAP đã ghi nhận."
                 tool_run.finding_count = len(findings)
+            except ScanStopped as error:
+                stopped = True
+                tool_run.status = "stopped"
+                tool_run.error_message = str(error) or "Đã dừng trước khi công cụ xuất kết quả; không có dữ liệu tạm từ công cụ này."
+            except ScanStopUnconfirmed as error:
+                stop_unconfirmed = True
+                tool_run.status = "failed"
+                tool_run.error_message = str(error)
+                failures.append(f"{tool_name}: {error}")
             except ScannerError as error:
                 tool_run.status = "failed"
                 tool_run.error_message = str(error)
                 failures.append(f"{tool_name}: {error}")
             finally:
+                if stop_token is not None:
+                    _scan_stop_check.reset(stop_token)
                 tool_run.finished_at = datetime.now(timezone.utc)
                 session.commit()
+            if stopped or stop_requested():
+                stopped = True
+                break
 
-        if scan_scope == "code":
+        if scan_scope == "code" and requested_stop_status() != "cancelling":
             inventory = build_inventory(repo_path, code_tool_evidence, scan_targets, exclude_patterns)
+            inventory["initial_repository"] = initial_file_count
             inventory["routes"] = collect_route_candidates(repo_path)
+            inventory["architecture"] = analyze_web_architecture(repo_path, inventory["routes"])
+            inventory["runtime_readiness"] = analyze_runtime_readiness(
+                repo_path, inventory["architecture"],
+            )
             scan_run.code_coverage_json = json.dumps(inventory, ensure_ascii=False)
+            code_routes_for_inventory = inventory["routes"]
             session.commit()
 
         # Do not create duplicate rows when a scanner reports the same rule and
@@ -1577,13 +2460,57 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             )
             session.add(finding)
 
-        scan_run.finished_at = datetime.now(timezone.utc)
-        if failures:
-            scan_run.status = "partial" if all_raw_findings else "failed"
-            scan_run.error_message = "; ".join(failures)
-        else:
-            scan_run.status = "completed"
+        # Compare-and-set prevents a late stop request from being overwritten
+        # by a stale ORM instance while the last findings are being saved.
+        session.flush()
+        finished = datetime.now(timezone.utc)
+        cancelling = requested_stop_status() == "cancelling"
+        if cancelling:
+            # Findings and metadata are committed atomically with the final
+            # status, so a late cancel cannot publish partial findings.
+            session.query(Finding).filter_by(scan_run_id=scan_run.id).delete(synchronize_session=False)
+            session.query(ScanToolRun).filter_by(scan_run_id=scan_run.id).update(
+                {ScanToolRun.finding_count: 0}, synchronize_session=False)
+            scan_run.code_coverage_json = None
+            scan_run.dast_discovery_json = None
+            scan_run.dast_preflight_json = None
+            session.flush()
+        final_status = ("partial" if all_raw_findings else "failed") if failures else "completed"
+        details = "; ".join(failures) if failures else None
+        updated = 0 if stopped or stop_unconfirmed else (session.query(ScanRun).filter(ScanRun.id == scan_run.id, ScanRun.status == "running")
+            .update({ScanRun.status: final_status, ScanRun.finished_at: finished, ScanRun.error_message: details},
+                    synchronize_session=False))
+        if not updated:
+            message = ("Không xác nhận được đã dừng công cụ: " if stop_unconfirmed else
+                       "Đã hủy theo yêu cầu; kết quả của lượt này không được lưu." if cancelling else
+                       "Đã dừng theo yêu cầu; kết quả chưa đầy đủ. Chỉ giữ dữ liệu các công cụ đã trả về.")
+            if failures:
+                message += " Lỗi công cụ: " + "; ".join(failures)
+            session.query(ScanRun).filter(ScanRun.id == scan_run.id, ScanRun.status.in_(["running", "stopping", "cancelling"])).update(
+                {ScanRun.status: "failed" if stop_unconfirmed else "cancelled" if cancelling else "stopped", ScanRun.finished_at: finished, ScanRun.error_message: message},
+                synchronize_session=False)
+        # Persist only normalized route metadata after the run is known not to
+        # be cancelled. A stopped run can still contribute its already saved
+        # discovery, while a cancelled run must leave no new reusable state.
+        if not cancelling and not stop_unconfirmed:
+            if scan_scope == "code" and code_routes_for_inventory is not None:
+                replace_code_route_entries(session, project.id, code_routes_for_inventory, scan_run.id,
+                                           project.repository_generation)
+            elif scan_scope == "dast" and dast_discovery_for_inventory is not None:
+                try:
+                    inventory_target = validate_dast_target(project.dast_target_url)
+                    inventory_extra = validate_dast_extra_origin(project.dast_extra_origin)
+                    upsert_endpoint_entries(
+                        session, project.id,
+                        entries_from_discovery(dast_discovery_for_inventory, inventory_target, inventory_extra),
+                        scan_run.id, project.repository_generation,
+                    )
+                except (ScannerError, TypeError, ValueError):
+                    # Inventory must never change the security result or turn
+                    # a successful ZAP report into a failed scan.
+                    pass
         session.commit()
+        session.expire(scan_run)
     finally:
         if repo_path:
             cleanup_repo(repo_path)

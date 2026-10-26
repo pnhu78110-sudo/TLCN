@@ -9,11 +9,28 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from diff_logic import diff_latest_two_runs
 from models import Base, Finding, Project, ScanRun, Team
-from pipeline import ScannerError, _finding_fingerprint, _redact_dast_payload, _write_auto_dast_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin
+from pipeline import ScannerError, _dast_seed_guidance, _finding_fingerprint, _redact_dast_payload, _recoverable_zap_xml_prolog_warning, _safe_dast_seed_url, _write_auto_dast_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin
 from dast_preflight import _OPENAPI_PROBE, _PROBE
 from db_migrations import migrate_schema
 from dast_coverage import compare_discovered_requests
 from pipeline import _read_discovered_requests
+
+
+def test_stopped_zap_without_report_is_not_called_complete(monkeypatch):
+    from pipeline import ScanStopped, _scan_stop_check, run_zap_scan
+    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
+    monkeypatch.setattr("pipeline._run_interruptible", lambda *_args, **_kwargs:
+                        (subprocess.CompletedProcess([], 1, "", ""), True))
+    token = _scan_stop_check.set(lambda: False)
+    try:
+        with pytest.raises(ScanStopped, match="không có finding"):
+            run_zap_scan("http://example.test", "baseline", target_type="auto")
+    finally:
+        _scan_stop_check.reset(token)
+
+
+def test_dast_accepts_common_local_bind_address_for_docker_desktop():
+    assert validate_dast_target("http://0.0.0.0:3000") == "http://host.docker.internal:3000"
 
 
 def test_har_discovery_summarizes_methods_and_redacts_secrets(tmp_path):
@@ -61,11 +78,190 @@ def test_auto_plan_keeps_passive_without_active_or_import(tmp_path):
     with open(path, encoding="utf-8") as handle:
         plan = json.load(handle)
     kinds = [job["type"] for job in plan["jobs"]]
-    assert "spider" in kinds and "spiderClient" in kinds
+    assert "spider" in kinds and "spiderClient" not in kinds
     assert "activeScan" not in kinds and "openapi" not in kinds
-    assert kinds.index("passiveScan-wait") < kinds.index("spiderClient")
-    assert plan["jobs"][kinds.index("spiderClient")]["parameters"]["runOnlyIfModern"]
+    assert "passiveScan-wait" in kinds
     assert plan["env"]["contexts"][0]["excludePaths"]
+
+
+def test_auto_plan_uses_only_safe_get_seed_urls(tmp_path):
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "active",
+                                 seed_urls=["http://example.test/api/health", "http://example.test/reports"])
+    plan = json.loads(open(path, encoding="utf-8").read())
+    requestor = next(job for job in plan["jobs"]
+                     if job["type"] == "requestor" and len(job.get("requests", [])) == 2)
+    assert requestor["requests"] == [
+        {"url": "http://example.test/api/health", "method": "GET"},
+        {"url": "http://example.test/reports", "method": "GET"},
+    ]
+    assert plan["jobs"].index(requestor) < next(i for i, job in enumerate(plan["jobs"]) if job["type"] == "spider")
+
+
+def test_dynamic_or_redacted_paths_are_never_reused_as_requestor_seed(tmp_path):
+    target = "http://example.test"
+    for suffix in ("/orders/{value}", "/products/%7Bvalue%7D", "/users/<id>"):
+        assert _safe_dast_seed_url(target + suffix, (target,)) is None
+    path = _write_auto_dast_plan(
+        str(tmp_path), target, 1, 2, "active",
+        seed_urls=[target + "/products", target + "/orders/{value}", target + "/users/%7Bvalue%7D"],
+    )
+    plan = json.loads(open(path, encoding="utf-8").read())
+    requestor = next(job for job in plan["jobs"]
+                     if job["type"] == "requestor" and job.get("requests") == [
+                         {"url": target + "/products", "method": "GET"}])
+    assert requestor["requests"] == [{"url": target + "/products", "method": "GET"}]
+
+
+def test_fast_guided_plan_keeps_traditional_crawler_for_mpa(tmp_path):
+    path = _write_auto_dast_plan(
+        str(tmp_path), "http://example.test", 1, 2, "active",
+        seed_urls=["http://example.test/orders"], guided_fast=True,
+    )
+    plan = json.loads(open(path, encoding="utf-8").read())
+    kinds = [job["type"] for job in plan["jobs"]]
+    assert "spider" in kinds
+    assert "spiderClient" not in kinds
+    assert "activeScan" in kinds
+    assert any(job["type"] == "requestor" and job.get("requests") == [
+        {"url": "http://example.test/orders", "method": "GET"}
+    ] for job in plan["jobs"])
+
+
+def test_demo_preset_has_an_explicit_one_minute_active_budget_and_keeps_discovery(tmp_path):
+    from pipeline import DAST_ACTIVE_PRESETS
+
+    assert DAST_ACTIVE_PRESETS["demo"] == {
+        "spider_minutes": 1, "active_minutes": 1, "ajax": False,
+    }
+    path = _write_auto_dast_plan(
+        str(tmp_path), "http://example.test", 1, DAST_ACTIVE_PRESETS["demo"]["active_minutes"], "active",
+        seed_urls=["http://example.test/orders"], guided_fast=True,
+    )
+    plan = json.loads(open(path, encoding="utf-8").read())
+    kinds = [job["type"] for job in plan["jobs"]]
+    active = next(job for job in plan["jobs"] if job["type"] == "activeScan")
+    assert active["parameters"]["maxScanDurationInMins"] == 1
+    assert "spider" in kinds and "spiderClient" not in kinds
+
+
+def test_fast_guided_plan_keeps_client_crawler_for_spa(tmp_path):
+    path = _write_auto_dast_plan(
+        str(tmp_path), "http://example.test", 1, 2, "active",
+        client_hint=True, seed_urls=["http://example.test/orders"], guided_fast=True,
+    )
+    plan = json.loads(open(path, encoding="utf-8").read())
+    kinds = [job["type"] for job in plan["jobs"]]
+    assert "spider" not in kinds
+    assert "spiderClient" in kinds
+    assert "activeScan" in kinds
+
+
+def test_first_scan_keeps_traditional_crawler_when_no_spa_hint(tmp_path):
+    path = _write_auto_dast_plan(str(tmp_path), "http://example.test", 1, 2, "active")
+    plan = json.loads(open(path, encoding="utf-8").read())
+    kinds = [job["type"] for job in plan["jobs"]]
+    assert "spider" in kinds and "spiderClient" not in kinds
+
+
+def test_dast_seed_guidance_uses_previous_gets_and_static_routes_safely():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused")
+    session.add(project); session.commit()
+    previous = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                       dast_target_snapshot="http://localhost:5173",
+                       dast_discovery_json=json.dumps({"requests": {"items": [
+                           {"method": "GET", "url": "http://host.docker.internal:5173/orders?token=secret"},
+                           {"method": "POST", "url": "http://host.docker.internal:5173/orders"},
+                           {"method": "GET", "url": "http://host.docker.internal:5173/logout"},
+                       ]}}))
+    code = ScanRun(project_id=project.id, status="completed", scan_scope="code",
+                   code_coverage_json=json.dumps({"routes": {"items": [
+                       {"method": "GET", "path": "/api/v1/reports", "file": "api.ts"},
+                       {"method": "GET", "path": "/api/v1/users/:id", "file": "api.ts"},
+                       {"method": "POST", "path": "/api/v1/orders", "file": "api.ts"},
+                   ]}, "architecture": {"classification": "spa_separate_backend", "confidence": "high",
+                                         "client_spider_hint": True}}))
+    session.add_all([previous, code]); session.commit()
+    session.add(Finding(scan_run_id=code.id, tool="semgrep", severity="high", title="test", file_path="api.ts", fingerprint="seed-route",
+                        raw_output=json.dumps({"extra": {"severity": "ERROR"}})))
+    session.commit()
+    guidance = _dast_seed_guidance(session, project.id, "http://host.docker.internal:5173",
+                                    "http://host.docker.internal:5001")
+    assert guidance["urls"] == [
+        "http://host.docker.internal:5173/orders",
+        "http://host.docker.internal:5001/api/v1/reports",
+    ]
+    meta = guidance["metadata"]
+    assert meta["previous_dast_run_id"] == previous.id and meta["code_run_id"] == code.id
+    assert meta["from_previous_dast"] == 1 and meta["from_sast_priority_routes"] == 1
+    assert meta["skipped_dynamic_code_routes"] == 1
+    assert meta["architecture_classification"] == "spa_separate_backend"
+    assert meta["architecture_client_spider_hint"] is True
+
+
+def test_dast_seed_guidance_uses_safe_site_tree_urls_when_har_is_unavailable():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused")
+    session.add(project); session.commit()
+    previous = ScanRun(
+        project_id=project.id, status="completed", scan_scope="dast",
+        dast_target_snapshot="http://localhost:3000",
+        dast_discovery_json=json.dumps({"urls": [
+            "http://host.docker.internal:3000/",
+            "http://host.docker.internal:3000/app",
+            "http://host.docker.internal:3000/_next/static/app.js",
+            "http://host.docker.internal:3000/logout",
+        ], "requests": None}),
+    )
+    session.add(previous); session.commit()
+
+    guidance = _dast_seed_guidance(session, project.id, "http://host.docker.internal:3000")
+
+    assert guidance["urls"] == [
+        "http://host.docker.internal:3000/",
+        "http://host.docker.internal:3000/app",
+    ]
+    assert guidance["metadata"]["previous_dast_run_id"] == previous.id
+    assert guidance["metadata"]["from_previous_discovered_urls"] == 2
+
+
+def test_fast_preflight_reuse_requires_recent_compatible_success():
+    from datetime import datetime, timezone
+    from pipeline import _reusable_fast_preflight
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused")
+    session.add(project); session.commit()
+    previous = ScanRun(
+        project_id=project.id, status="completed", scan_scope="dast",
+        dast_target_snapshot="http://localhost:5173",
+        finished_at=datetime.now(timezone.utc),
+        dast_preflight_json=json.dumps({
+            "auth_mode": "browser", "auth_verify_url": "http://host.docker.internal:5001/me",
+            "auth_status": "preflight_verified", "checks": {
+                "target": {"reachable": True}, "extra_origin": {"reachable": True},
+                "login": {"reachable": True}, "auth_check": {"reachable": True},
+            },
+        }),
+        dast_discovery_json=json.dumps({"origins": [
+            {"origin": "http://host.docker.internal:5173"},
+            {"origin": "http://host.docker.internal:5001"},
+        ]}),
+    )
+    session.add(previous); session.commit()
+    auth = {"mode": "browser", "login_url": "http://host.docker.internal:5173/login",
+            "verify_url": "http://host.docker.internal:5001/me"}
+    reused = _reusable_fast_preflight(session, project.id, "http://localhost:5173",
+                                      None, auth, "http://host.docker.internal:5001")
+    assert reused and reused[1] == previous.id
+    assert _reusable_fast_preflight(session, project.id, "http://localhost:5174",
+                                    None, auth, "http://host.docker.internal:5001") is None
 
 
 def test_client_plan_excludes_common_sensitive_paths_without_claiming_complete_safety(tmp_path):
@@ -91,7 +287,25 @@ def test_client_hint_enables_browser_discovery(tmp_path):
     with open(path, encoding="utf-8") as handle:
         plan = json.load(handle)
     client = next(job for job in plan["jobs"] if job["type"] == "spiderClient")
-    assert client["parameters"]["runOnlyIfModern"] is False
+    assert "runOnlyIfModern" not in client["parameters"]
+
+
+def test_only_completed_client_spider_xml_prolog_warnings_are_recoverable():
+    output = "\n".join([
+        "Job spider started",
+        "Job spider finished, time taken: 00:00:00",
+        "Job spiderClient started",
+        "[Fatal Error] :1:1: Content is not allowed in prolog.",
+        "[Fatal Error] :1:1: Content is not allowed in prolog.",
+        "Job spiderClient finished, time taken: 00:00:04",
+        "Job report started",
+        "Job report finished, time taken: 00:00:00",
+    ])
+    assert _recoverable_zap_xml_prolog_warning(output) == 2
+    assert _recoverable_zap_xml_prolog_warning(output.replace(
+        "Job spiderClient finished, time taken: 00:00:04\n", "")) == 0
+    assert _recoverable_zap_xml_prolog_warning(output.replace(
+        "Content is not allowed in prolog.", "Unexpected parser failure.")) == 0
 
 
 def test_browser_auth_starts_with_link_only_ajax_spider(tmp_path):
@@ -103,6 +317,19 @@ def test_browser_auth_starts_with_link_only_ajax_spider(tmp_path):
     assert plan["jobs"][0]["requests"] == [{"url": "http://example.test", "method": "GET"}]
     assert plan["jobs"][1]["type"] == "spiderAjax"
     assert plan["jobs"][1]["parameters"]["elements"] == ["a"]
+
+
+def test_fast_guided_browser_crawl_has_a_small_state_budget(tmp_path):
+    auth = {"mode": "browser", "login_url": "http://example.test/login"}
+    path = _write_auto_dast_plan(
+        str(tmp_path), "http://example.test", 1, 2, "active", auth=auth,
+        seed_urls=["http://example.test/dashboard"], guided_fast=True,
+    )
+    plan = json.loads(open(path, encoding="utf-8").read())
+    ajax = next(job for job in plan["jobs"] if job["type"] == "spiderAjax")["parameters"]
+    assert ajax["maxCrawlDepth"] == 3
+    assert ajax["maxCrawlStates"] == 4
+    assert ajax["eventWait"] == ajax["reloadWait"] == 250
 
 
 def test_two_origin_plan_uses_one_budget_and_checks_session(tmp_path):

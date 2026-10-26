@@ -26,6 +26,8 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "email_verification_otps", "purpose",
                                    "purpose VARCHAR(30) NOT NULL DEFAULT 'verify_email'")
         if "scan_runs" in tables:
+            _add_column_if_missing(connection, "scan_runs", "repository_generation",
+                                   "repository_generation INTEGER NOT NULL DEFAULT 1")
             _add_column_if_missing(connection, "scan_runs", "code_scan_include_paths", "code_scan_include_paths TEXT")
             _add_column_if_missing(connection, "scan_runs", "code_scan_exclude_paths", "code_scan_exclude_paths TEXT")
             _add_column_if_missing(connection, "scan_runs", "code_coverage_json", "code_coverage_json TEXT")
@@ -58,7 +60,17 @@ def migrate_schema(engine) -> None:
                                    "error_message TEXT")
             _add_column_if_missing(connection, "scan_runs", "github_delivery_id",
                                    "github_delivery_id VARCHAR(100)")
+        if "dast_endpoint_inventory" in tables:
+            # The table itself is created by SQLAlchemy metadata. Keep this
+            # small compatibility guard for databases started during an older
+            # development build of the inventory feature.
+            _add_column_if_missing(connection, "dast_endpoint_inventory", "source_site_tree",
+                                   "source_site_tree INTEGER NOT NULL DEFAULT 0")
+            _add_column_if_missing(connection, "dast_endpoint_inventory", "repository_generation",
+                                   "repository_generation INTEGER NOT NULL DEFAULT 1")
         if "projects" in tables:
+            _add_column_if_missing(connection, "projects", "repository_generation",
+                                   "repository_generation INTEGER NOT NULL DEFAULT 1")
             _add_column_if_missing(connection, "projects", "webhook_public_base_url", "webhook_public_base_url VARCHAR(500)")
             _add_column_if_missing(connection, "projects", "code_scan_include_paths", "code_scan_include_paths TEXT NOT NULL DEFAULT ''")
             _add_column_if_missing(connection, "projects", "code_scan_exclude_paths", "code_scan_exclude_paths TEXT NOT NULL DEFAULT 'node_modules,dist,build,.git,coverage,.venv,venv'")

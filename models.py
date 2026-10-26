@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     Column, Integer, String, Text, DateTime, ForeignKey, UniqueConstraint
 )
-from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy.orm import declarative_base, relationship, object_session
 from sqlalchemy import create_engine
 from flask_login import UserMixin
 
@@ -113,6 +113,10 @@ class Project(Base):
     team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
     name = Column(String(150), nullable=False)
     repo_url = Column(String(500), nullable=False)
+    # Incremented when the project is pointed at another repository. This
+    # keeps route guidance from an earlier repository revision out of DAST
+    # without deleting the audit history the owner may still need to view.
+    repository_generation = Column(Integer, nullable=False, default=1)
 
     # PAT (Personal Access Token) của GitHub, cần mã hoá trước khi lưu -
     # KHÔNG lưu plaintext, đây chỉ là cột chứa bản đã mã hoá
@@ -138,8 +142,10 @@ class Project(Base):
     # Existing projects must explicitly reconfirm authorization after upgrade.
     dast_authorized = Column(Integer, nullable=False, default=0)
     dast_profile = Column(String(20), nullable=False, default="baseline")
-    # web = crawler-based website scan; openapi = import an OpenAPI/Swagger
-    # definition so ZAP can test known API endpoints without crawling first.
+    # New configurations use the automatic web flow.  Historic values such as
+    # ``web`` and ``openapi`` remain readable so older scan records retain an
+    # accurate snapshot.  An OpenAPI document is an optional discovery source,
+    # not a separate website architecture in the current UI.
     dast_target_type = Column(String(20), nullable=False, default="web")
     dast_api_definition_url = Column(String(500), nullable=True)
     # Traditional spider is fastest for HTML; client spider uses a real browser
@@ -157,7 +163,8 @@ class Project(Base):
     # Authenticated DAST is opt-in. Credentials are read from environment
     # variables at scan time and never stored in this database.
     dast_auth_enabled = Column(Integer, nullable=False, default=0)
-    # form = conventional HTML POST; api_jwt = JSON login returning a token.
+    # form = conventional HTML POST; api_jwt = JSON login returning a token;
+    # oauth2_password = OAuth 2.0 password-grant form login returning a token.
     dast_auth_mode = Column(String(20), nullable=False, default="form")
     dast_auth_login_url = Column(String(500), nullable=True)
     dast_auth_verify_url = Column(String(500), nullable=True)
@@ -175,7 +182,7 @@ class Project(Base):
     # form logins that do not use a token (for example, simple lab apps).
     dast_auth_csrf_field = Column(String(100), nullable=True)
     # Dot path in the JSON response, e.g. ``authentication.token`` for Juice
-    # Shop. Header settings are used only by api_jwt mode.
+    # Shop. Header settings are used by both token API authentication modes.
     dast_auth_token_path = Column(String(200), nullable=True, default="token")
     dast_auth_header_name = Column(String(100), nullable=True, default="Authorization")
     dast_auth_header_prefix = Column(String(100), nullable=True, default="Bearer ")
@@ -183,9 +190,53 @@ class Project(Base):
 
     team = relationship("Team", back_populates="projects")
     scan_runs = relationship("ScanRun", back_populates="project", cascade="all, delete-orphan")
+    dast_endpoints = relationship("DastEndpointInventory", back_populates="project",
+                                  cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<Project id={self.id} name={self.name}>"
+
+
+class DastEndpointInventory(Base):
+    """Project-local, non-sensitive route inventory used to guide later DAST runs.
+
+    This is deliberately not a stored ZAP session. Only a normalized HTTP
+    method and path are retained; query strings, headers, bodies and test
+    account material are never written to this table.
+    """
+    __tablename__ = "dast_endpoint_inventory"
+    __table_args__ = (
+        UniqueConstraint("project_id", "repository_generation", "origin_scope", "target_key", "method", "path",
+                         name="uq_dast_endpoint_inventory_route"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    repository_generation = Column(Integer, nullable=False, default=1, index=True)
+    # target / extra are observed origins. auto is a repository route and is
+    # mapped only to the owner-authorized backend origin when appropriate.
+    origin_scope = Column(String(12), nullable=False, default="target", index=True)
+    # Prevents an observation for an old target becoming a seed after target
+    # configuration changes. Code-derived auto entries use an empty key.
+    target_key = Column(String(600), nullable=False, default="", index=True)
+    method = Column(String(12), nullable=False, default="GET")
+    path = Column(String(500), nullable=False)
+    source_code = Column(Integer, nullable=False, default=0)
+    source_dast = Column(Integer, nullable=False, default=0)
+    source_site_tree = Column(Integer, nullable=False, default=0)
+    source_openapi = Column(Integer, nullable=False, default=0)
+    observed_by_zap = Column(Integer, nullable=False, default=0)
+    dynamic_path = Column(Integer, nullable=False, default=0)
+    seed_eligible = Column(Integer, nullable=False, default=0)
+    first_seen_run_id = Column(Integer, nullable=True)
+    last_seen_run_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    project = relationship("Project", back_populates="dast_endpoints")
+
+    def __repr__(self):
+        return f"<DastEndpointInventory project={self.project_id} {self.method} {self.path}>"
 
 
 # ---------------------------------------------------------------------------
@@ -196,12 +247,15 @@ class ScanRun(Base):
 
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    # Immutable snapshot used only to isolate route/inventory guidance after
+    # the owner changes this project's repository URL.
+    repository_generation = Column(Integer, nullable=False, default=1, index=True)
 
     commit_hash = Column(String(40), nullable=True)
     # "push" | "manual" | "scheduled"
     trigger = Column(String(20), nullable=False, default="manual")
 
-    # queued | running | completed | partial | failed.  A partial/failed run
+    # queued | running | stopping | stopped | cancelling | cancelled | completed | partial | failed. A stopped/partial/failed run
     # must never be used as the baseline for declaring older findings fixed.
     status = Column(String(20), nullable=False, default="queued")
     # code = SAST/SCA, dast = OWASP ZAP. Keeping scopes separate prevents a
@@ -239,6 +293,27 @@ class ScanRun(Base):
 
     def __repr__(self):
         return f"<ScanRun id={self.id} project={self.project_id} trigger={self.trigger}>"
+
+    @property
+    def display_number(self):
+        """Project-local scan number for presentation, never the global PK.
+
+        ``id`` remains the immutable internal/database identifier used by URLs,
+        foreign keys and audit history.  The web layer assigns this ordinal from
+        the project's chronological scan history, so every new project starts
+        visibly at scan number 1.
+        """
+        session = object_session(self)
+        numbers = (session.info.get(("project_scan_numbers", self.project_id), {})
+                   if session is not None else {})
+        return numbers.get(self.id) or getattr(self, "_display_number", None) or self.id
+
+    def display_number_for(self, scan_run_id):
+        """Format a related scan ID using this run's project-local mapping."""
+        session = object_session(self)
+        numbers = (session.info.get(("project_scan_numbers", self.project_id), {})
+                   if session is not None else {})
+        return numbers.get(scan_run_id, scan_run_id)
 
 
 class ScanToolRun(Base):

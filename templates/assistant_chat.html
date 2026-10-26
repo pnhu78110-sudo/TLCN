@@ -5,6 +5,17 @@
 
 <div class="panel" style="max-width:920px">
   <div class="panel-head"><div><h2>Trợ lý AppSec</h2><div class="sub">Chỉ dùng cho phân tích phòng thủ. Không cung cấp hướng dẫn khai thác.</div></div><span class="tool-tag">{{ project.name }}</span></div>
+  <div class="sub" style="margin:12px 16px 0">Bạn có thể dán link GitHub công khai hoặc bấm <b>Hướng dẫn clone &amp; chạy repo</b>. AI chỉ đọc README và manifest cấu hình, rồi gợi ý các bước để bạn tự chạy app và lấy URL DAST; không tự clone, chạy lệnh hay đổi repository của project.</div>
+  <div style="margin:10px 16px 0;padding:10px 12px;border:1px solid rgba(55,124,255,.18);border-radius:8px;background:rgba(55,124,255,.045)">
+    <div style="font-weight:700;font-size:13px">Hỗ trợ cấu hình DAST theo dữ liệu project</div>
+    <p class="sub" style="margin:4px 0 8px">AI chỉ nhận metadata cấu hình, route tĩnh từ Code Scan và trạng thái lượt quét; không nhận mật khẩu, token hoặc toàn bộ mã nguồn. Các route chỉ là gợi ý, vẫn phải xác minh trước khi quét.</p>
+    <div style="display:flex;flex-wrap:wrap;gap:6px">
+      <button type="button" class="dast-ai-question" data-question="Đọc repository GitHub đang cấu hình cho project này, rồi hướng dẫn tôi clone, cài dependencies, chạy app và lấy URL thực tế để cấu hình DAST. Chỉ nêu lệnh có căn cứ từ README hoặc manifest; nói rõ điều gì cần tự xác nhận.">Hướng dẫn clone &amp; chạy repo</button>
+      <button type="button" class="dast-ai-question" data-question="Dựa vào dữ liệu project hiện có, hướng dẫn tôi cấu hình DAST có đăng nhập. Nêu rõ mục nào đã có bằng chứng và mục nào tôi phải tự kiểm tra.">Gợi ý cấu hình DAST</button>
+      <button type="button" class="dast-ai-question" data-question="Các URL đăng nhập và URL kiểm tra phiên nào được source code gợi ý? Giải thích vì sao không được xem đó là đã xác minh.">Giải thích URL gợi ý</button>
+      <button type="button" class="dast-ai-question" data-question="Dựa vào trạng thái DAST gần nhất, vì sao xác minh đăng nhập có thể thất bại và tôi nên kiểm tra theo thứ tự nào?">Chẩn đoán đăng nhập</button>
+    </div>
+  </div>
   <div id="chat-log" style="padding:16px;min-height:310px;max-height:520px;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
     {% for message in messages %}
     <div style="align-self:{% if message.role == 'user' %}flex-end{% else %}flex-start{% endif %};max-width:82%;padding:11px 13px;border:1px solid {% if message.role == 'user' %}rgba(80,201,255,.35){% else %}var(--border){% endif %};border-radius:11px;background:{% if message.role == 'user' %}rgba(80,201,255,.08){% else %}var(--panel-2){% endif %};white-space:pre-wrap;font-size:13px;line-height:1.55">{{ message.content }}</div>
@@ -13,7 +24,7 @@
     {% endfor %}
   </div>
   <form id="chat-form" style="display:flex;gap:10px;padding:0 16px 16px">
-    <textarea id="chat-input" maxlength="1800" required placeholder="Nhập câu hỏi về finding hoặc project..." rows="2" style="flex:1;resize:vertical"></textarea>
+    <textarea id="chat-input" maxlength="1800" required placeholder="Nhập câu hỏi về finding hoặc project..." rows="2" style="flex:1;resize:vertical">{{ suggested_question or '' }}</textarea>
     <button id="chat-send" class="scan-btn" type="submit">Gửi</button>
   </form>
 </div>
@@ -25,6 +36,12 @@
   const chatInput = document.getElementById('chat-input');
   const chatLog = document.getElementById('chat-log');
   const chatSend = document.getElementById('chat-send');
+  document.querySelectorAll('.dast-ai-question').forEach((button) => {
+    button.addEventListener('click', () => {
+      chatInput.value = button.dataset.question || '';
+      chatInput.focus();
+    });
+  });
   const addBubble = (text, role) => {
     const empty = document.getElementById('empty-chat'); if (empty) empty.remove();
     const bubble = document.createElement('div');

@@ -1,8 +1,9 @@
 """Bounded, read-only HTTP checks from the same Docker network as ZAP."""
 import json
-import os
 import subprocess
 from urllib.parse import urlsplit, urlunsplit
+
+from dast_config import zap_docker_image
 
 
 _PROBE = r'''
@@ -50,7 +51,7 @@ print(json.dumps(result))
 
 def probe_docker_urls(urls, timeout=45):
     """Return only status/hints; never store response bodies or credentials."""
-    image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+    image = zap_docker_image()
     completed = subprocess.run(
         ["docker", "run", "--rm", "-i", "--entrypoint", "python3", image, "-c", _PROBE],
         input=json.dumps(urls), capture_output=True, text=True, encoding="utf-8",
@@ -118,7 +119,7 @@ def probe_openapi_spec(target, explicit_url=None):
     candidates = [url for url in candidates if url and _is_dast_url_in_scope(url, target)]
     if not candidates:
         return None
-    image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+    image = zap_docker_image()
     try:
         result = subprocess.run(["docker", "run", "--rm", "-i", "--entrypoint", "python3", image,
                                  "-c", _OPENAPI_PROBE], input=json.dumps(candidates),

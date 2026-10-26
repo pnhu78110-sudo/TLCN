@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 
 import pytest
 
+from dast_config import zap_docker_image
 from pipeline import run_dast_preflight, run_zap_scan, _write_client_spider_plan
 
 
@@ -183,7 +184,7 @@ def test_browser_auth_passive_reports_missing_csp(split_target, monkeypatch):
 def test_real_target_single_get_passive_csp():
     """Send only a GET to an explicitly supplied target, then inspect the ZAP report."""
     target = os.environ["SENTRIAI_ZAP_PASSIVE_TARGET"]
-    image = os.environ.get("ZAP_DOCKER_IMAGE", "ghcr.io/zaproxy/zaproxy:stable")
+    image = zap_docker_image()
     with tempfile.TemporaryDirectory(prefix="sentriai_csp_probe_") as directory:
         plan_path = _write_client_spider_plan(directory, target, 1, 2)
         with open(plan_path, encoding="utf-8") as stream:
@@ -454,7 +455,7 @@ def test_client_spider_authenticates_and_discovers_javascript_route():
             env = os.environ.copy()
             env.update(SENTRIAI_DAST_USERNAME="test", SENTRIAI_DAST_PASSWORD="test-pass")
             result = subprocess.run(["docker", "run", "--rm", "-e", "SENTRIAI_DAST_USERNAME", "-e", "SENTRIAI_DAST_PASSWORD",
-                "-v", f"{directory}:/zap/wrk:rw", "ghcr.io/zaproxy/zaproxy:stable", "zap.sh", "-cmd", "-autorun",
+                "-v", f"{directory}:/zap/wrk:rw", zap_docker_image(), "zap.sh", "-cmd", "-autorun",
                 "/zap/wrk/automation-plan.json"], capture_output=True, text=True, env=env, timeout=180)
             assert result.returncode == 0
             assert server.authenticated_js_visits > 0, "Client Spider did not reach the JavaScript-only route with an authenticated session"

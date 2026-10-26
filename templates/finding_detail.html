@@ -12,6 +12,7 @@
 </div>
 
 {% set grade = severity_evidence(finding) %}
+{% set integrity = scanner_evidence_state(finding) %}
 <section class="panel" style="margin-top:18px">
   <div class="panel-head"><h2>Căn cứ mức độ</h2></div>
   <div style="padding:16px;line-height:1.6">
@@ -20,6 +21,7 @@
     {% if grade.vectors %}<p><b>Vector trong dữ liệu nguồn:</b> {{ grade.vectors|join('; ') }}. Đây là thông tin tham khảo; chưa xác định vector nào tạo ra điểm tối đa.</p>{% endif %}
     <p>{{ grade.reason }}</p>
     <p class="sub">{{ grade.verification }} Không tự nâng Critical chỉ theo CWE.</p>
+    {% if not integrity.severity_consistent %}<p class="scan-note"><b>Bản ghi lịch sử chưa được đối chiếu:</b> finding này bị loại khỏi dashboard, báo cáo và ngữ cảnh AI vì thiếu raw output scanner hoặc mức lưu không khớp dữ liệu gốc. Hãy chạy lại công cụ để có evidence mới.</p>{% else %}<p class="sub">Đã đối chiếu: mức hiển thị tái tính khớp raw output scanner được lưu cùng finding.</p>{% endif %}
     {% if grade.reference %}<a href="{{ grade.reference }}" target="_blank" rel="noopener">Tài liệu công cụ ↗</a>{% endif %}
   </div>
 </section>
@@ -44,7 +46,7 @@
         <select name="assignee_user_id" required style="flex:1"><option value="">Chọn người xử lý</option>{% for member in assignable_members %}<option value="{{ member.user_id }}" {% if finding.assignee_user_id == member.user_id %}selected{% endif %}>{{ member.user.name }} · {{ member.role }}</option>{% endfor %}</select><button class="mini-btn">Giao việc</button>
       </form>
       {% endif %}
-      {% if current_role in ['owner', 'member'] %}
+      {% if current_role in ['owner', 'member'] and integrity.severity_consistent %}
       <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:12px">
         <select name="status" style="flex:1">
           {% if current_role == 'owner' %}<option value="new" {% if finding.status == 'new' %}selected{% endif %}>Mới</option>{% endif %}
@@ -52,7 +54,7 @@
           {% if current_role == 'owner' %}<option value="fixed" {% if finding.status == 'fixed' %}selected{% endif %}>Đã xác nhận fix</option><option value="ignored" {% if finding.status == 'ignored' %}selected{% endif %}>Bỏ qua</option>{% endif %}
         </select><button class="mini-btn">Cập nhật</button>
       </form>
-      {% endif %}
+      {% elif current_role in ['owner', 'member'] %}<p class="sub">AI bị tắt với bản ghi chưa được đối chiếu raw output scanner.</p>{% endif %}
     </div>
   </section>
 </div>

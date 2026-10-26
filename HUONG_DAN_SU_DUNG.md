@@ -92,6 +92,8 @@ Kết quả DAST được lưu riêng với Code Scan. Một lần quét ZAP có
 
 Luồng tự động không dùng đăng nhập trình duyệt có thể chạy spider thường và bổ sung Client Spider khi phát hiện dấu hiệu ứng dụng hiện đại. Khi chọn đăng nhập trình duyệt, luồng này dùng AJAX Spider với cấu hình hạn chế thao tác như trình bày bên dưới. Active có ngân sách 2/4/8 phút cho giai đoạn kiểm thử; khởi động, khám phá và xuất báo cáo làm tổng thời gian dài hơn.
 
+Để kết quả demo có thể đối chiếu, SentriAI mặc định chạy `ghcr.io/zaproxy/zaproxy:2.16.1` thay vì tag `stable`. Giữ nguyên image, cấu hình và database test đã reset giữa các lượt so sánh. Hệ thống không tự reset database của ứng dụng target; hãy dùng lệnh seed/migrate do chính repository target cung cấp.
+
 ### Localhost và Docker
 
 Khi ZAP chạy trong Docker trên Windows, hãy nhập `http://localhost:PORT`. SentriAI tự đổi nội bộ sang `host.docker.internal` để container ZAP truy cập được ứng dụng.

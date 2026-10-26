@@ -12,7 +12,7 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
     Mỗi phần tử trong list là 1 object Finding.
     """
     query = (session.query(ScanRun).filter_by(project_id=project_id)
-             .filter(ScanRun.status.in_(["completed", "partial"]))
+             .filter(ScanRun.status.in_(["completed", "partial", "stopped"]))
              .filter(ScanRun.scan_scope == scan_scope))
 
     # Baseline and Active ZAP scans are distinct observations. Comparing them
@@ -26,7 +26,7 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
     # A partial run may show newly found issues, but it must never mark an
     # older finding fixed: one scanner may have failed or not completed.
     latest_observed = runs[0] if runs else None
-    if latest_observed and latest_observed.status == "partial":
+    if latest_observed and latest_observed.status in {"partial", "stopped"}:
         previous_completed = next((run for run in runs[1:] if run.status == "completed"), None)
         latest_by_fp = {finding.fingerprint: finding for finding in latest_observed.findings}
         previous_by_fp = ({finding.fingerprint: finding for finding in previous_completed.findings}

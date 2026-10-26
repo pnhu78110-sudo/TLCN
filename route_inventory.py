@@ -2,14 +2,160 @@
 import ast
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
 _EXCLUDE = {"node_modules", ".git", ".venv", "venv", "dist", "build", "coverage"}
+_JS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx")
+_SOURCE_SUFFIXES = _JS_SUFFIXES + (".py",)
+_LOGIN_PATH = re.compile(r"(?:^|/)(?:login|log-in|signin|sign-in)(?:/|$)", re.I)
+_VERIFY_PATH_RANK = {
+    "/app": 0, "/dashboard": 1, "/account": 2, "/profile": 3,
+    "/settings": 4, "/me": 5, "/home": 6, "/admin": 7,
+}
+_AUTH_UNSAFE_PATH = re.compile(r"(?:^|/)(?:login|log-in|signin|sign-in|logout|signout|"
+                               r"register|signup|sign-up|reset|forgot|verify)(?:/|$)", re.I)
 
 
 def _join(*parts):
     return "/" + "/".join(p.strip("/") for p in parts if p and p.strip("/"))
+
+
+def _next_dynamic_segment(segment):
+    """Represent a Next.js file-system dynamic segment without inventing a value."""
+    optional_catch_all = re.fullmatch(r"\[\[\.\.\.([^\]/]+)\]\]", segment)
+    catch_all = re.fullmatch(r"\[\.\.\.([^\]/]+)\]", segment)
+    plain = re.fullmatch(r"\[([^\]/]+)\]", segment)
+    if optional_catch_all:
+        return "{" + optional_catch_all.group(1) + "...}"
+    if catch_all:
+        return "{..." + catch_all.group(1) + "}"
+    if plain:
+        return "{" + plain.group(1) + "}"
+    return segment
+
+
+def _next_path(parts):
+    """Return a conservative URL path for a Next file-system route.
+
+    Route groups do not appear in a Next.js URL. Parallel and intercepted
+    routes are intentionally skipped because their public URL depends on the
+    parent layout/navigation and cannot be derived safely from one filename.
+    """
+    output = []
+    for part in parts:
+        if part.startswith("@") or part.startswith("_") or part.startswith("."):
+            return None
+        if part.startswith("(") and part.endswith(")"):
+            if part.startswith("(."):
+                return None
+            continue
+        output.append(_next_dynamic_segment(part))
+    return _join(*output)
+
+
+def _next_route_entries(relative, text):
+    """Extract static Next.js App Router/Pages Router candidates from a file.
+
+    This reads filenames and explicit exported HTTP handlers only. It does not
+    execute JavaScript, infer middleware rewrites, or claim that a route is
+    authenticated.
+    """
+    parts = relative.replace("\\", "/").split("/")
+    if not parts or not relative.endswith(_JS_SUFFIXES):
+        return []
+    stem = parts[-1].rsplit(".", 1)[0]
+    entries = []
+
+    # App Router: src/app/(group)/login/page.tsx -> /login; route.ts
+    # exposes only the explicitly exported methods.
+    if "app" in parts:
+        app_index = parts.index("app")
+        if stem in {"page", "route"}:
+            path = _next_path(parts[app_index + 1:-1])
+            if path is not None:
+                if stem == "page":
+                    entries.append(("GET", path, "Next.js App Router file-system page"))
+                else:
+                    methods = [match.group(1).upper() for match in re.finditer(
+                        r"\bexport\s+(?:async\s+)?(?:function|const)\s+"
+                        r"(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\b", text)]
+                    for method in dict.fromkeys(methods):
+                        entries.append((method, path, "Next.js App Router route handler"))
+                    if not methods:
+                        entries.append(("UNKNOWN", path,
+                                        "Next.js App Router handler; method is not a literal export"))
+        return entries
+
+    # Pages Router: src/pages/login.tsx -> /login; src/pages/api/x.ts -> /api/x.
+    if "pages" in parts and stem not in {"_app", "_document", "_error"}:
+        pages_index = parts.index("pages")
+        path_parts = parts[pages_index + 1:-1] + ([] if stem == "index" else [stem])
+        path = _next_path(path_parts)
+        if path is not None:
+            entries.append(("GET", path, "Next.js Pages Router file-system page/API candidate"))
+    return entries
+
+
+def _catalog_url(target, path):
+    """Build a display-only root-relative suggestion from a target URL."""
+    try:
+        parsed = urlsplit(target or "")
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def suggest_auth_urls(target, catalog):
+    """Suggest stable login and post-login URLs from stored route metadata.
+
+    Suggestions are *not* authentication conclusions. In particular, a route
+    called ``/dashboard`` may be public in a particular application. The
+    caller must still verify anonymous 401/403-or-redirect then authenticated
+    200 before an authorized scan starts.
+    """
+    items = catalog.get("items", []) if isinstance(catalog, dict) else []
+    if not isinstance(items, list):
+        items = []
+    static = []
+    for route in items:
+        if not isinstance(route, dict):
+            continue
+        path = route.get("path")
+        if (not isinstance(path, str) or not path.startswith("/") or
+                re.search(r"[{}<>:*]", path)):
+            continue
+        static.append(route)
+
+    def unique_routes(routes):
+        result, seen = [], set()
+        for route in routes:
+            path = route["path"]
+            if path in seen or not _catalog_url(target, path):
+                continue
+            seen.add(path)
+            result.append({"path": path, "url": _catalog_url(target, path),
+                           "file": route.get("file"), "framework": route.get("framework")})
+        return result[:5]
+
+    login = unique_routes(sorted(
+        (route for route in static if route.get("method") == "GET" and _LOGIN_PATH.search(route["path"])),
+        key=lambda route: (route["path"].count("/"), route["path"])))
+    verify = unique_routes(sorted(
+        (route for route in static if route.get("method") == "GET" and
+         route["path"].rstrip("/") in _VERIFY_PATH_RANK and not _AUTH_UNSAFE_PATH.search(route["path"])),
+        key=lambda route: (_VERIFY_PATH_RANK[route["path"].rstrip("/")], route["path"])))
+    return {
+        "login": login,
+        "verify": verify,
+        "default_login_url": login[0]["url"] if login else None,
+        "default_verify_url": verify[0]["url"] if verify else None,
+        "has_code_routes": bool(items),
+        "notice": ("Gợi ý được suy ra từ route tĩnh trong mã nguồn đã quét; không dùng "
+                   "request nội bộ, query tạm thời hay dữ liệu đăng nhập."),
+    }
 
 
 def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16 * 1024 * 1024):
@@ -18,7 +164,7 @@ def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16
     for directory, names, files in os.walk(root, followlinks=False):
         names[:] = sorted(n for n in names if n not in _EXCLUDE and not os.path.islink(os.path.join(directory, n)))
         for name in sorted(files):
-            if not name.endswith((".ts", ".js", ".py")) or name.endswith((".d.ts", ".min.js")):
+            if not name.endswith(_SOURCE_SUFFIXES) or name.endswith((".d.ts", ".min.js")):
                 continue
             path = os.path.join(directory, name)
             if os.path.islink(path): continue
@@ -38,7 +184,7 @@ def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16
                 continue
             relative = os.path.relpath(path, root).replace("\\", "/")
             sources.append((relative, text))
-            if name.endswith((".ts", ".js")):
+            if name.endswith(_JS_SUFFIXES):
                 prefixes.update(re.findall(r"\.setGlobalPrefix\(\s*['\"]([^'\"]+)['\"]\s*\)", text))
         if truncated: break
     prefix = next(iter(prefixes)) if len(prefixes) == 1 else None
@@ -49,7 +195,9 @@ def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16
                                "file": file, "line": line, "note": note, "mount_unknown": mount_unknown})
 
     for file, text in sources:
-        if file.endswith((".ts", ".js")):
+        if file.endswith(_JS_SUFFIXES):
+            for method, path, note in _next_route_entries(file, text):
+                add("Next.js", method, path, file, 1, note)
             controllers = list(re.finditer(r"@Controller\(\s*(?:['\"]([^'\"]*)['\"]\s*)?\)", text))
             if len(controllers) == 1:
                 controller = controllers[0].group(1) or ""

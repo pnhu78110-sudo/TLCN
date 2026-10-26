@@ -146,11 +146,13 @@ SentriAI dùng **Baseline/passive scan** làm mặc định. Profile này phù h
 
 ### Active Scan (chỉ target được ủy quyền)
 
-Owner có thể chọn `Active · Authorized` trong khung DAST. Active Scan dùng ZAP Full Scan và Ajax Spider, có thể gửi payload kiểm thử để phát hiện lỗi như XSS/SQLi nên có thể tìm thấy finding High trên ứng dụng lab như OWASP Juice Shop.
+Owner có thể chọn `Active · Authorized` trong khung DAST. Active Scan dùng ZAP Full Scan và Ajax Spider khi phù hợp, có thể gửi payload kiểm thử để phát hiện lỗi như XSS/SQLi nên có thể tìm thấy finding High trên ứng dụng lab như OWASP Juice Shop.
 
-Chỉ bật profile này khi bạn sở hữu target hoặc có ủy quyền rõ ràng. Giao diện và backend đều yêu cầu xác nhận riêng trước khi lưu. Active Scan giới hạn spider 2 phút, active phase 5 phút và tối đa 12 phút toàn bộ job; giữ Baseline cho target công khai/Render nếu chưa có quyền kiểm thử chủ động.
+Chỉ bật profile này khi bạn sở hữu target hoặc có ủy quyền rõ ràng. Giao diện và backend đều yêu cầu xác nhận riêng trước khi lưu. Ngân sách Active Scan được chọn theo profile Nhanh/Cân bằng/Chuyên sâu; thời gian tổng còn gồm khởi động ZAP, khám phá, xác thực và xuất báo cáo. Giữ Baseline cho target công khai/Render nếu chưa có quyền kiểm thử chủ động.
 
-Lần đầu chạy Docker sẽ tải image `zaproxy/zap-stable`, có thể mất vài phút.
+SentriAI mặc định dùng image ZAP đã ghim `ghcr.io/zaproxy/zaproxy:2.16.1`, thay vì tag `stable`, để môi trường demo ít thay đổi giữa các lần quét. Có thể chủ động đổi sang bản đã kiểm chứng hoặc digest bất biến qua biến môi trường `ZAP_DOCKER_IMAGE`; không nên đổi image ngay trong lúc đối chiếu kết quả demo.
+
+Trước khi demo Active Scan, hãy reset **database test của chính ứng dụng target** bằng lệnh do repository target cung cấp (ví dụ seed/migrate hoặc `docker compose` của target), rồi dùng cùng dữ liệu test cho các lượt so sánh. SentriAI không tự xóa hay reset database của target vì không thể an toàn với mọi dự án.
 
 ## 8. Team và phân quyền
 
