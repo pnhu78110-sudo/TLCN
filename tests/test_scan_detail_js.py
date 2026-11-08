@@ -50,7 +50,7 @@ assert.ok(rows.every(row => row.hidden));
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js is not installed")
-def test_inventory_shows_recorded_and_errors_per_tool_and_other_statuses_separately():
+def test_inventory_keeps_unknown_sast_state_separate_from_osv_evidence():
     script_path = Path(__file__).resolve().parents[1] / "static" / "scan-detail.js"
     harness = r"""
 const fs = require('fs');
@@ -75,7 +75,7 @@ const makeRows = () => Array.from({length: 33}, (_, i) => ({hidden:false, datase
 function table(mode) {
   const search = control(), filter = control('all'), prev = control(), next = control();
   const count = control(), empty = control(), hint = control(), label = control(), toolFilter = control('all');
-  const rows = makeRows().filter((row, i) => mode === 'tool' || i >= 3);
+  const rows = makeRows().filter((row, i) => mode === 'tool' || i >= 20);
   const columns = ['bandit', 'semgrep', 'osv-scanner'].map(name => ({hidden:false, dataset:{inventoryColumn:name}}));
   const items = {'[data-table-search]':search, '[data-table-filter]':filter, '[data-table-prev]':prev,
     '[data-table-next]':next, '[data-table-count]':count, '[data-table-empty]':empty,
@@ -109,11 +109,8 @@ tools[2].trigger('click');
 assert.strictEqual(primary.count.textContent, 'Hiển thị 1–3 / 3');
 assert.strictEqual(primary.label.textContent, 'Nguồn OSV báo có finding');
 assert.deepStrictEqual(primary.columns.map(col => col.hidden), [true, true, false]);
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–15 / 30');
+assert.strictEqual(separate.count.textContent, 'Hiển thị 1–13 / 13');
 separate.toolFilter.value = 'bandit'; separate.toolFilter.trigger('change');
-separate.filter.value = 'not_scanned'; separate.filter.trigger('change');
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–5 / 5');
-separate.filter.value = 'unknown'; separate.filter.trigger('change');
 assert.strictEqual(separate.count.textContent, 'Hiển thị 1–6 / 6');
 separate.toolFilter.value = 'semgrep'; separate.toolFilter.trigger('change');
 assert.strictEqual(separate.count.textContent, 'Hiển thị 1–13 / 13');

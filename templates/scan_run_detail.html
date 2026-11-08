@@ -9,7 +9,12 @@
     <h2>{% if run.scan_scope == 'code' %}Kết quả Code Scan{% else %}Kết quả DAST · ZAP{% endif %}</h2>
     <p>{% if run.scan_scope == 'dast' %}{{ run.scan_profile|capitalize }}{% if run.dast_scan_preset %} · {{ run.dast_scan_preset|capitalize }}{% endif %} · {% endif %}{{ run.created_at|vn_time }} · {{ run|scan_duration }} · {{ run.status }}</p>
   </div>
-  {% if run.status in ['completed', 'partial', 'stopped'] %}<a class="scan-detail-link" href="{{ url_for('findings_list', project_id=project.id, scope=run.scan_scope, run_id=run.id) }}">Xem bảng finding →</a>{% endif %}
+  {% if run.status in ['completed', 'partial', 'stopped'] %}
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    {% if run.scan_scope == 'code' %}<a class="filter-chip" href="{{ url_for('project_reports', project_id=project.id, run_id=run.id) }}">Báo cáo lượt này</a>{% endif %}
+    <a class="scan-detail-link" href="{{ url_for('findings_list', project_id=project.id, scope=run.scan_scope, run_id=run.id) }}">Xem bảng finding →</a>
+  </div>
+  {% endif %}
 </div>
 <div class="scan-detail-page">
   {% include "_scan_run_info.html" %}

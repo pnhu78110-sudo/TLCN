@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import create_engine, text
 
-from db_migrations import migrate_schema
-from pipeline import _read_discovered_urls, _write_client_spider_plan
-import pipeline
-from dast_coverage import compare_dast_findings, summarize_dast_findings
+from core.db_migrations import migrate_schema
+from scanning.pipeline import _read_discovered_urls, _write_client_spider_plan
+import scanning.pipeline as pipeline
+from dast.dast_coverage import compare_dast_findings, summarize_dast_findings
 
 
 def test_finding_comparison_separates_info_security_and_unknown():

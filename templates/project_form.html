@@ -1,18 +1,113 @@
 {% extends "base.html" %}
 {% set active = 'project_new' if is_new else 'settings' %}
 {% block content %}
-<div class="page-heading"><div><div class="eyebrow">PROJECT CONFIGURATION</div><h2>{% if is_new %}Tạo dự án mới{% else %}Cấu hình dự án{% endif %}</h2><p>Kết nối repository và thiết lập policy bảo mật riêng cho dự án.</p></div></div>
-<div class="panel"><form method="post" style="padding:22px;max-width:760px;display:grid;gap:16px">
-  <label>Tên dự án<input name="name" required value="{{ '' if is_new else project.name }}"></label>
-  <label>Git repository URL<input name="repo_url" required placeholder="https://github.com/you/project.git" value="{{ '' if is_new else project.repo_url }}"></label>
-  {% if is_new %}
-  <label>Team<input name="team_name" list="team-suggestions" required placeholder="Nhập team mới hoặc chọn team cũ"><datalist id="team-suggestions">{% for team in teams %}<option value="{{ team.name }}">{% endfor %}</datalist><small class="sub">Tên mới sẽ tạo team mới và bạn là Owner.</small></label>
-  {% else %}
-  <div style="border-top:1px solid var(--border);padding-top:17px"><div class="eyebrow">SLA & RELEASE POLICY</div><p class="sub">SentriAI tự đặt hạn xử lý khi scanner phát hiện finding mới. Đây là policy theo dõi nội bộ, không tự chặn GitHub.</p><div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px"><label>Critical (giờ)<input type="number" min="1" name="sla_critical_hours" value="{{ project.sla_critical_hours }}"></label><label>High (giờ)<input type="number" min="1" name="sla_high_hours" value="{{ project.sla_high_hours }}"></label><label>Medium (giờ)<input type="number" min="1" name="sla_medium_hours" value="{{ project.sla_medium_hours }}"></label></div><label style="display:block;margin-top:12px">Cảnh báo release khi còn<select name="block_release_severity" style="margin-top:6px;width:100%"><option value="critical" {% if project.block_release_severity=='critical' %}selected{% endif %}>Critical</option><option value="high" {% if project.block_release_severity=='high' %}selected{% endif %}>High hoặc cao hơn</option><option value="medium" {% if project.block_release_severity=='medium' %}selected{% endif %}>Medium hoặc cao hơn</option><option value="off" {% if project.block_release_severity=='off' %}selected{% endif %}>Không cảnh báo</option></select></label></div>
-  <div style="border-top:1px solid var(--border);padding-top:17px"><div class="eyebrow">CODE SCAN SCOPE</div><p class="sub">Dành cho repository lớn. Bandit/Semgrep chỉ quét phạm vi này; OSV vẫn đọc dependency manifest/lockfile toàn repo để tránh bỏ sót CVE.</p><label>Thư mục/file cần quét<textarea name="code_scan_include_paths" rows="2" maxlength="1000" placeholder="Để trống = toàn bộ repository. Ví dụ: server, client/src">{{ project.code_scan_include_paths or '' }}</textarea></label><label style="display:block;margin-top:10px">Bỏ qua thư mục/pattern<textarea name="code_scan_exclude_paths" rows="2" maxlength="1000" placeholder="node_modules, dist, build">{{ project.code_scan_exclude_paths or 'node_modules,dist,build,.git,coverage,.venv,venv' }}</textarea></label><small class="sub">Ngăn cách bằng dấu phẩy hoặc xuống dòng. Chỉ nhập đường dẫn tương đối trong repository, ví dụ <span class="mono">server</span> hoặc <span class="mono">client/src</span>.</small></div>
-  <div style="border-top:1px solid var(--border);padding-top:17px"><div class="eyebrow">GITHUB WEBHOOK</div><p class="sub">Mỗi lần push vào nhánh mặc định, GitHub sẽ gửi event có chữ ký; SentriAI xác thực, clone repository rồi xếp Code Scan nền. Không cần bấm quét tay.</p><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="webhook_enabled" value="1" {% if project.webhook_enabled %}checked{% endif %}> Bật GitHub webhook cho dự án này</label><label style="display:block;margin-top:10px">Public base URL của SentriAI<input name="webhook_public_base_url" value="{{ project.webhook_public_base_url or '' }}" placeholder="https://abc.trycloudflare.com hoặc https://sentriai.example.com" style="margin-top:6px;width:100%"><small class="sub">GitHub không gọi được <span class="mono">localhost</span>. Khi chạy máy cá nhân, dùng URL HTTPS từ Cloudflare Tunnel/ngrok; khi deploy, dùng domain của app.</small></label>{% if webhook_callback_url %}<div class="code-block mono" style="margin-bottom:5px">{{ webhook_callback_url }}</div>{% else %}<div class="code-block" style="margin-bottom:5px;color:#a76510;background:#fff8e9;border-color:#f3d39d">Chưa có URL công khai: nhập Public base URL rồi lưu để lấy Payload URL.</div>{% endif %}<small class="sub">GitHub → repository → Settings → Webhooks → Add webhook. Payload URL là ô phía trên; Content type: <span class="mono">application/json</span>; Secret: <span class="mono">{{ project.webhook_secret }}</span>; chọn <strong>Just the push event</strong>. Bấm Active rồi Add webhook.</small></div>
-  <div style="border-top:1px solid var(--border);padding-top:17px"><div class="eyebrow">PRIVATE REPOSITORY TOKEN</div><label>GitHub PAT (để trống nếu không đổi)<input type="password" name="github_token" autocomplete="new-password" placeholder="Chỉ cần cho private repository"></label><small class="sub">Token mới được mã hóa trước khi lưu DB và không hiển thị lại. Ưu tiên fine-grained PAT chỉ có quyền Contents: Read.</small></div>
-  {% endif %}
-  <button class="scan-btn" style="justify-self:start">{% if is_new %}Tạo dự án{% else %}Lưu cấu hình{% endif %}</button>
-</form></div>
+<div class="page-heading">
+  <div>
+    <div class="eyebrow">PROJECT CONFIGURATION</div>
+    <h2>{% if is_new %}Tạo dự án mới{% else %}Cấu hình dự án{% endif %}</h2>
+    <p>{% if is_new %}Khai báo repository trước, sau đó có thể quét Code Scan hoặc cấu hình DAST.{% else %}Các mục được nhóm theo repository, phạm vi quét, tự động hoá và theo dõi xử lý.{% endif %}</p>
+  </div>
+</div>
+
+<div class="panel">
+  <form method="post" class="project-settings-form">
+    <section class="settings-section settings-section-first">
+      <div class="settings-section-head">
+        <div><div class="eyebrow">1 · REPOSITORY</div><h3>Thông tin dự án & mã nguồn</h3></div>
+        <span class="settings-hint">Bắt buộc</span>
+      </div>
+      <div class="settings-grid two-col">
+        <label>Tên dự án<input name="name" required value="{{ '' if is_new else project.name }}" placeholder="Ví dụ: Website bán hàng"></label>
+        <label>Git repository URL<input name="repo_url" required placeholder="https://github.com/you/project.git" value="{{ '' if is_new else project.repo_url }}"><small class="sub">Hỗ trợ HTTPS hoặc SSH URL của Git repository.</small></label>
+      </div>
+      {% if not is_new %}
+      <div class="settings-note warning"><b>Đổi repository:</b> lịch sử cũ vẫn được giữ để audit, nhưng SentriAI tạo một thế hệ repository mới và không dùng lại route/inventory DAST của repository cũ.</div>
+      <div class="settings-grid one-col compact-top">
+        <label>GitHub PAT <span class="sub">(chỉ repository private; để trống để giữ token đã lưu)</span>
+          <input type="password" name="github_token" autocomplete="new-password" placeholder="Chỉ cần cho private repository">
+          <small class="sub">Token mới được mã hoá trước khi lưu và không hiện lại.{% if project.github_token_enc %} <b style="color:var(--fixed)">Đã có token mã hoá cho project này.</b>{% endif %} Ưu tiên fine-grained PAT chỉ có quyền Contents: Read.</small>
+        </label>
+      </div>
+      {% endif %}
+    </section>
+
+    {% if is_new %}
+    <section class="settings-section">
+      <div class="settings-section-head"><div><div class="eyebrow">2 · WORKSPACE</div><h3>Không gian làm việc</h3></div><span class="settings-hint">Bắt buộc</span></div>
+      <label>Team<input name="team_name" list="team-suggestions" required placeholder="Nhập team mới hoặc chọn team cũ"><datalist id="team-suggestions">{% for team in teams %}<option value="{{ team.name }}">{% endfor %}</datalist><small class="sub">Tên mới sẽ tạo team mới và bạn là Owner.</small></label>
+    </section>
+    {% else %}
+    <section class="settings-section">
+      <div class="settings-section-head">
+        <div><div class="eyebrow">2 · CODE SCAN</div><h3>Phạm vi quét mã nguồn</h3></div>
+        <span class="settings-hint">Tuỳ chỉnh</span>
+      </div>
+      <p class="sub settings-description">Để trống phạm vi là quét toàn bộ repository. Bandit/Semgrep theo phạm vi này; OSV vẫn đọc dependency manifest/lockfile toàn repo để tránh bỏ sót CVE.</p>
+      <div class="settings-grid two-col">
+        <label>Chỉ quét thư mục/file này<textarea name="code_scan_include_paths" rows="3" maxlength="1000" placeholder="Để trống = toàn bộ repository. Ví dụ: server, client/src">{{ project.code_scan_include_paths or '' }}</textarea></label>
+        <label>Bỏ qua thư mục/pattern<textarea name="code_scan_exclude_paths" rows="3" maxlength="1000" placeholder="node_modules, dist, build">{{ project.code_scan_exclude_paths or 'node_modules,dist,build,.git,coverage,.venv,venv' }}</textarea></label>
+      </div>
+      <p class="sub">Ngăn cách bằng dấu phẩy hoặc xuống dòng. Chỉ nhập đường dẫn tương đối trong repository, ví dụ <span class="mono">server</span> hoặc <span class="mono">client/src</span>.</p>
+    </section>
+
+    <details class="settings-details">
+      <summary><span><span class="eyebrow">3 · THEO DÕI XỬ LÝ</span><b>Thời hạn xử lý (SLA) & cảnh báo dashboard</b><small>Giữ mặc định nếu chưa cần tuỳ chỉnh · chỉ dùng cho theo dõi nội bộ</small></span><span class="settings-hint">Mở cấu hình</span></summary>
+      <div class="settings-details-body">
+        <div class="settings-note"><b>SLA để làm gì?</b> Khi scanner ghi nhận finding Critical, High hoặc Medium, SentriAI đặt hạn xử lý tương ứng. Dashboard sẽ đánh dấu finding quá hạn và hiện cảnh báo khi vẫn còn rủi ro theo ngưỡng đã chọn. SLA không chặn GitHub, không tự gửi PR và không tự xác nhận lỗi đã được sửa.</div>
+        <div class="settings-grid three-col">
+          <label>Critical (giờ)<input type="number" min="1" name="sla_critical_hours" value="{{ project.sla_critical_hours }}"><small class="sub">Mặc định 24 giờ</small></label>
+          <label>High (giờ)<input type="number" min="1" name="sla_high_hours" value="{{ project.sla_high_hours }}"><small class="sub">Mặc định 168 giờ</small></label>
+          <label>Medium (giờ)<input type="number" min="1" name="sla_medium_hours" value="{{ project.sla_medium_hours }}"><small class="sub">Mặc định 720 giờ</small></label>
+        </div>
+        <label class="compact-top">Cảnh báo trên dashboard khi còn<select name="block_release_severity"><option value="critical" {% if project.block_release_severity=='critical' %}selected{% endif %}>Critical</option><option value="high" {% if project.block_release_severity=='high' %}selected{% endif %}>High hoặc cao hơn</option><option value="medium" {% if project.block_release_severity=='medium' %}selected{% endif %}>Medium hoặc cao hơn</option><option value="off" {% if project.block_release_severity=='off' %}selected{% endif %}>Không cảnh báo</option></select></label>
+      </div>
+    </details>
+
+    <details class="settings-details" {% if project.webhook_enabled %}open{% endif %}>
+      <summary><span><span class="eyebrow">4 · THEO DÕI CẬP NHẬT</span><b>GitHub webhook: nhận thay đổi sau khi push</b><small>{% if project.webhook_enabled %}Đang chờ bạn xác nhận phạm vi quét{% else %}Tuỳ chọn · không cần bật nếu chỉ quét thủ công{% endif %}</small></span><span class="settings-hint">{% if project.webhook_enabled %}Đang bật{% else %}Mở cấu hình{% endif %}</span></summary>
+      <div class="settings-details-body">
+        <p class="sub settings-description">Sau mỗi push vào nhánh mặc định, GitHub gửi event có chữ ký. SentriAI ghi nhận commit và danh sách file thay đổi, sau đó chờ Owner/Member xác nhận quét toàn bộ hoặc chỉ phần thay đổi. Hệ thống không tự quét và không tự chạy DAST.</p>
+        <label class="checkbox-row"><input id="webhook-enabled" type="checkbox" name="webhook_enabled" value="1" {% if project.webhook_enabled %}checked{% endif %}> <span><b>Bật GitHub webhook cho dự án này</b><small>Chỉ bật khi GitHub gọi được URL công khai của SentriAI.</small></span></label>
+        <label class="compact-top">Public base URL của SentriAI<input name="webhook_public_base_url" value="{{ project.webhook_public_base_url or '' }}" placeholder="https://abc.trycloudflare.com hoặc https://sentriai.example.com"><small class="sub">GitHub không gọi được <span class="mono">localhost</span>. Khi chạy máy cá nhân, dùng URL HTTPS từ Cloudflare Tunnel/ngrok; khi deploy, dùng domain của app.</small></label>
+        {% if webhook_callback_url %}
+          <div class="code-block mono settings-callback">{{ webhook_callback_url }}</div>
+        {% else %}
+          <div class="settings-note warning">Chưa có URL công khai: nhập Public base URL rồi lưu để lấy Payload URL.</div>
+        {% endif %}
+        <p class="sub">GitHub → repository → Settings → Webhooks → Add webhook. Payload URL là ô phía trên; Content type: <span class="mono">application/json</span>; Secret: <span class="mono">{{ project.webhook_secret }}</span>; chọn <b>Just the push event</b>, bật Active rồi Add webhook.</p>
+      </div>
+    </details>
+    {% endif %}
+
+    <div class="settings-actions">
+      <button class="scan-btn">{% if is_new %}Tạo dự án{% else %}Lưu cấu hình{% endif %}</button>
+      {% if not is_new %}<span class="sub">Thay đổi chỉ có hiệu lực với các lượt quét bắt đầu sau khi lưu.</span>{% endif %}
+    </div>
+  </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<style>
+  .project-settings-form{padding:0 22px 22px;max-width:980px;display:grid;gap:0}
+  .settings-section{padding:21px 0;border-top:1px solid var(--border)}
+  .settings-section-first{border-top:0}
+  .settings-section-head{display:flex;justify-content:space-between;align-items:flex-start;gap:15px;margin-bottom:13px}
+  .settings-section-head h3{margin:4px 0 0;font-size:15px}
+  .settings-hint{display:inline-flex;align-items:center;min-height:22px;padding:3px 8px;border-radius:999px;background:#f1f4f8;color:#718096;font-size:10px;font-weight:800;white-space:nowrap}
+  .settings-grid{display:grid;gap:12px}.settings-grid.two-col{grid-template-columns:repeat(2,minmax(0,1fr))}.settings-grid.three-col{grid-template-columns:repeat(3,minmax(0,1fr))}.settings-grid.one-col{grid-template-columns:minmax(0,1fr)}
+  .project-settings-form label{display:grid;gap:6px;color:var(--text);font-size:12px;font-weight:700}.project-settings-form label small{font-weight:400}.project-settings-form input,.project-settings-form select,.project-settings-form textarea{width:100%;box-sizing:border-box}.project-settings-form textarea{resize:vertical;line-height:1.45}
+  .settings-description{margin:0 0 12px;line-height:1.55}.compact-top{margin-top:12px}.settings-note{margin-top:13px;padding:10px 11px;border:1px solid #dbeaf9;border-radius:8px;background:#f4f9ff;color:var(--text-dim);font-size:11.5px;line-height:1.55}.settings-note.warning{border-color:#f3d39d;background:#fff8e9;color:#9a6414}
+  .settings-details{border-top:1px solid var(--border)}.settings-details>summary{list-style:none;display:flex;justify-content:space-between;gap:15px;align-items:center;padding:17px 0;cursor:pointer}.settings-details>summary::-webkit-details-marker{display:none}.settings-details>summary span:first-child{display:grid;gap:4px}.settings-details>summary b{font-size:14px}.settings-details>summary small{color:var(--muted);font-size:11px;font-weight:400}.settings-details[open]>summary{border-bottom:1px solid var(--border)}.settings-details-body{padding:16px 0 20px}.checkbox-row{display:flex!important;grid-template-columns:auto minmax(0,1fr);align-items:flex-start;gap:9px!important;margin-top:13px}.checkbox-row input{width:auto!important;margin:2px 0 0}.checkbox-row span{display:grid;gap:3px}.checkbox-row small{color:var(--muted);font-weight:400}.settings-callback{margin:13px 0 9px;overflow-wrap:anywhere}.settings-actions{display:flex;align-items:center;gap:12px;padding-top:20px;border-top:1px solid var(--border)}
+  @media(max-width:720px){.project-settings-form{padding:0 16px 18px}.settings-grid.two-col,.settings-grid.three-col{grid-template-columns:1fr}.settings-section-head,.settings-details>summary{align-items:flex-start;flex-direction:column}.settings-actions{align-items:flex-start;flex-direction:column}}
+</style>
+<script>
+  (() => {
+    const toggle = document.getElementById('webhook-enabled');
+    if (!toggle) return;
+    toggle.addEventListener('change', () => {
+      if (toggle.checked) toggle.closest('details').open = true;
+    });
+  })();
+</script>
 {% endblock %}

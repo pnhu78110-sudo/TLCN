@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from dast_preflight import _OPENAPI_PROBE
-from route_inventory import collect_route_candidates, compare_routes, rank_route_guidance
-from scan_inventory import build_inventory, scanner_evidence, initial_repository_count
-from severity_evidence import normalized_scanner_severity, osv_severity, severity_evidence, scanner_evidence_state
-from pipeline import (_zap_openapi_import_summary, ScannerError, _scanner_result_list,
+from dast.dast_preflight import _OPENAPI_PROBE
+from repository.route_inventory import collect_route_candidates, compare_routes, rank_route_guidance
+from scanning.scan_inventory import build_inventory, scanner_evidence, initial_repository_count
+from scanning.severity_evidence import normalized_scanner_severity, osv_severity, severity_evidence, scanner_evidence_state
+from scanning.pipeline import (_zap_openapi_import_summary, ScannerError, _scanner_result_list,
                       run_bandit, run_osv_scanner, run_semgrep)
 
 
@@ -38,7 +38,7 @@ def test_semgrep_critical_is_preserved_from_raw_scanner_output(tmp_path, monkeyp
     source.write_text("print('test')", encoding="utf-8")
     raw = {"results": [{"path": str(source), "check_id": "demo.rule", "start": {"line": 1},
                          "extra": {"severity": "CRITICAL", "message": "demo"}}]}
-    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: raw)
+    monkeypatch.setattr("scanning.pipeline._run_json_command", lambda *_args, **_kwargs: raw)
     findings = run_semgrep(str(tmp_path))
     assert findings[0]["severity"] == "critical"
     persisted = SimpleNamespace(tool="semgrep", severity="critical", raw_output=json.dumps(findings[0]["raw"]))
@@ -47,7 +47,7 @@ def test_semgrep_critical_is_preserved_from_raw_scanner_output(tmp_path, monkeyp
 
 def test_bandit_skips_non_python_repository_without_running_the_binary(tmp_path, monkeypatch):
     (tmp_path / "index.php").write_text("<?php echo 'hello';", encoding="utf-8")
-    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Bandit must not run"))
+    monkeypatch.setattr("scanning.pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Bandit must not run"))
     findings = run_bandit(str(tmp_path), [str(tmp_path)], [])
     assert findings == []
     assert findings.not_applicable is True
@@ -56,7 +56,7 @@ def test_bandit_skips_non_python_repository_without_running_the_binary(tmp_path,
 
 def test_semgrep_skips_repository_without_recognised_source_without_running_the_binary(tmp_path, monkeypatch):
     (tmp_path / "README.md").write_text("documentation only", encoding="utf-8")
-    monkeypatch.setattr("pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Semgrep must not run"))
+    monkeypatch.setattr("scanning.pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Semgrep must not run"))
     findings = run_semgrep(str(tmp_path), [str(tmp_path)], [])
     assert findings == []
     assert findings.not_applicable is True
@@ -70,13 +70,38 @@ def test_osv_runs_from_clone_and_marks_missing_dependency_source_not_applicable(
         seen.update({"command": command, "tool_name": tool_name, "timeout": timeout, "cwd": cwd})
         raise ScannerError("OSV-Scanner không tạo dữ liệu JSON (exit code 128): No package sources found")
 
-    monkeypatch.setattr("pipeline._run_json_command", no_package_source)
+    monkeypatch.setattr("scanning.pipeline._run_json_command", no_package_source)
     findings = run_osv_scanner(str(tmp_path))
     assert findings == []
     assert findings.not_applicable is True
     assert seen["command"] == ["osv-scanner", "--format", "json", "-r", "."]
     assert seen["cwd"] == str(tmp_path)
     assert "manifest" in findings.note
+
+
+def test_incremental_osv_keeps_only_dependency_sources_in_confirmed_scope(tmp_path, monkeypatch):
+    """A changed-file report must not inherit an unrelated lockfile CVE."""
+    changed = tmp_path / "app.py"
+    lockfile = tmp_path / "requirements.txt"
+    changed.write_text("print('changed')", encoding="utf-8")
+    lockfile.write_text("demo==1.0", encoding="utf-8")
+    raw = {"results": [{
+        "source": {"path": str(lockfile)},
+        "packages": [{
+            "package": {"name": "demo", "version": "1.0"},
+            "groups": [{"max_severity": 9.1, "ids": ["CVE-demo"]}],
+            "vulnerabilities": [{"id": "CVE-demo"}],
+        }],
+    }]}
+    monkeypatch.setattr("scanning.pipeline._run_json_command", lambda *_args, **_kwargs: raw)
+
+    unrelated = run_osv_scanner(str(tmp_path), [str(changed)])
+    assert unrelated == []
+    assert unrelated.not_applicable is False
+
+    scoped = run_osv_scanner(str(tmp_path), [str(lockfile)])
+    assert len(scoped) == 1
+    assert scoped[0]["file_path"] == "requirements.txt"
 
 
 @pytest.mark.parametrize("source,expected", [
@@ -211,7 +236,7 @@ def test_initial_count_flags_unreadable_directory(tmp_path, monkeypatch):
     def failed_walk(_root, followlinks, onerror):
         onerror(PermissionError("unreadable"))
         return iter([])
-    monkeypatch.setattr("scan_inventory.os.walk", failed_walk)
+    monkeypatch.setattr("scanning.scan_inventory.os.walk", failed_walk)
     assert initial_repository_count(str(tmp_path)) == {"total": 0, "incomplete": True, "walk_error_count": 1}
 
 

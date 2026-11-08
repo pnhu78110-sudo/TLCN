@@ -1,4 +1,4 @@
-from dast_config import DEFAULT_ZAP_DOCKER_IMAGE, zap_docker_image
+from dast.dast_config import DEFAULT_ZAP_DOCKER_IMAGE, zap_docker_image
 
 
 def test_default_zap_image_is_a_pinned_release(monkeypatch):

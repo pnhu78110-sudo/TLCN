@@ -1,6 +1,6 @@
 import json
 
-from architecture_analysis import analyze_web_architecture
+from repository.architecture_analysis import analyze_web_architecture
 
 
 def test_nextjs_is_classified_as_full_stack_hybrid(tmp_path):

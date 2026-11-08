@@ -9,12 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from dast_config import zap_docker_image
+from dast.dast_config import zap_docker_image
+from scanning.pipeline import _stop_zap_container
 
 
 @pytest.mark.skipif(os.environ.get("SENTRIAI_TEST_ZAP_LIVE") != "1", reason="requires Docker and an existing ZAP image")
 def test_zap_cmd_exposes_local_api_during_automation(tmp_path):
-    from pipeline import _stop_zap_container
     plan = {"env": {"contexts": []}, "jobs": [{"type": "delay", "parameters": {"time": "120"}}]}
     (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
     name = "sentriai-stop-test-" + uuid.uuid4().hex[:12]
@@ -55,7 +55,7 @@ def test_zap_cmd_exposes_local_api_during_automation(tmp_path):
 @pytest.mark.skipif(os.environ.get("SENTRIAI_TEST_ZAP_LIVE") != "1", reason="requires Docker and an existing ZAP image")
 @pytest.mark.parametrize("profile", ["baseline", "active"])
 def test_dast_stop_retains_live_zap_alerts(tmp_path, monkeypatch, profile):
-    from pipeline import _scan_stop_check, run_zap_scan, _dast_scope_regex
+    from scanning.pipeline import _scan_stop_check, run_zap_scan, _dast_scope_regex
     seen = []
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -85,8 +85,8 @@ def test_dast_stop_retains_live_zap_alerts(tmp_path, monkeypatch, profile):
         with open(path, "w", encoding="utf-8") as stream:
             json.dump(plan, stream)
         return path
-    monkeypatch.setattr("pipeline._write_auto_dast_plan", make_plan)
-    monkeypatch.setattr("pipeline.probe_openapi_spec", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline._write_auto_dast_plan", make_plan)
+    monkeypatch.setattr("scanning.pipeline.probe_openapi_spec", lambda *_args: None)
     started = time.monotonic()
     token = _scan_stop_check.set(lambda: bool(
         time.monotonic() - started > 90 or

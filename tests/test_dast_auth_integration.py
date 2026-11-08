@@ -9,8 +9,8 @@ from urllib.parse import parse_qs
 
 import pytest
 
-from dast_config import zap_docker_image
-from pipeline import run_dast_preflight, run_zap_scan, _write_client_spider_plan
+from dast.dast_config import zap_docker_image
+from scanning.pipeline import run_dast_preflight, run_zap_scan, _write_client_spider_plan
 
 
 class SplitApiHandler(BaseHTTPRequestHandler):
@@ -225,7 +225,7 @@ def test_local_project_browser_passive_csp(monkeypatch):
     """Optional authorized local project regression; do not print credentials or responses."""
     import sqlite3
     from dotenv import load_dotenv
-    from secrets_store import decrypt_secret
+    from core.secrets_store import decrypt_secret
 
     load_dotenv()
     with sqlite3.connect("file:app.db?mode=ro", uri=True) as db:

@@ -6,13 +6,14 @@ import re
 import tempfile
 import hashlib
 import hmac
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 # Set before importing app so tests never touch the developer's app.db.
@@ -21,31 +22,42 @@ if TEST_DB.exists():
     TEST_DB.unlink()
 os.environ["SECPIPE_DATABASE_URL"] = f"sqlite:///{TEST_DB.as_posix()}"
 os.environ["FLASK_SECRET_KEY"] = "test-only-secret-key"
-# Demo fixtures are opt-in in the application; tests that exercise the UI
-# explicitly request them in their isolated database.
+# UI tests opt in to demo fixtures in their isolated database.
 os.environ["SECPIPE_SEED_DEMO"] = "1"
 
 from app import (app, SessionLocal, assign_project_scan_numbers, build_project_report_data, canonical_github_repo_url,
                  normalize_webhook_public_base_url, project_report_markdown, project_report_pdf,
-                 _reject_transient_dast_auth_url, _ai_dast_context)  # noqa: E402
-from ai_service import chat_prompt  # noqa: E402
-from ai_service import (finding_evidence_pack, generate_grounded_finding_analysis,
-                        redact_sensitive_text, scanner_guidance, validate_evidence_citations)  # noqa: E402
-from diff_logic import apply_diff_to_status, diff_latest_two_runs  # noqa: E402
-from models import Base, DastEndpointInventory, Finding, Project, ScanRun, Team, User  # noqa: E402
-from pipeline import (  # noqa: E402
+                 _reject_transient_dast_auth_url, _ai_dast_context,
+                 _local_runtime_setup_answer, _public_runtime_setup_answer, _manual_fixed_reappearance,
+                 _dast_origin_aggregation, _reserve_gemini_request, _dispatch_next_queued_code_scan,
+                 verify_github_signature)  # noqa: E402
+from services.ai_service import chat_prompt, compact_assistant_reply, generate_gemini_text  # noqa: E402
+from services.ai_service import (finding_evidence_pack, generate_grounded_finding_analysis,
+                        generate_grounded_remediation, grounded_remediation_prompt,
+                        redact_sensitive_text, remediation_request_bundle, scanner_guidance,
+                        validate_evidence_citations)  # noqa: E402
+from scanning.diff_logic import apply_diff_to_status, diff_latest_two_runs  # noqa: E402
+from core.db_migrations import migrate_schema  # noqa: E402
+from models import (AIChatMessage, AIExplanationVersion, AIUsageEvent, Base, DastEndpointInventory, Finding, FindingStatusLog,
+                    PendingCodeChange, Project, ScanRun, Team, TeamMember, User)  # noqa: E402
+from scanning.pipeline import (  # noqa: E402
     _find_dependency_line, _get_api_auth_header, _redact_scan_diagnostic, _write_client_spider_plan, ScanStopped,
     _scan_stop_check, _run_interruptible,
-    _dast_scope_regex, _is_dast_url_in_scope, _prepare_form_auth_for_zap, _write_zap_form_auth_context, _write_zap_scope_context, resolve_code_scan_scope,
-    _run_json_command, _not_applicable, normalize_dast_target, run_full_scan, run_zap_scan, ScannerError,
+    _configure_form_plan, _dast_scope_regex, _is_dast_url_in_scope, _prepare_form_auth_for_zap,
+    _write_zap_form_auth_context, _write_zap_scope_context, parse_dast_form_extra_fields, resolve_code_scan_scope,
+    _run_json_command, _not_applicable, normalize_dast_target, validate_dast_target, run_full_scan, run_zap_scan, ScannerError,
+    cleanup_repo, clone_repo,
 )
-from security import MemoryRateLimiter  # noqa: E402
-from secrets_store import decrypt_secret, encrypt_secret  # noqa: E402
+from core.security import (MemoryRateLimiter, environment_is_production, rate_limiter,
+                           security_response_headers, validate_production_debug,
+                           validate_production_secret)  # noqa: E402
+from core.secrets_store import decrypt_secret, encrypt_secret  # noqa: E402
+from repository.push_changes import parse_selected_paths, summarize_push_payload  # noqa: E402
 
 
 def csrf_from(response):
     match = re.search(r"name='_csrf_token'.*?value=t", response.get_data(as_text=True))
-    # The token is inserted by JS; obtain it from the signed test-client session.
+    # Read the JS token from the signed test session.
     assert match
     return None
 
@@ -54,6 +66,115 @@ def session_csrf(client):
     client.get("/login")
     with client.session_transaction() as flask_session:
         return flask_session["_csrf_token"]
+
+
+def test_extracted_route_modules_keep_public_endpoint_names():
+    endpoints = {rule.endpoint for rule in app.url_map.iter_rules()}
+    expected = {
+        "overview", "dast_inventory", "findings_list", "finding_detail",
+        "index", "login", "register", "verify_email", "resend_verification_email",
+        "forgot_password", "reset_password", "resend_password_reset_otp", "logout",
+        "team_detail", "add_team_member", "update_team_member_role",
+        "transfer_team_owner", "remove_team_member", "create_project", "project_settings",
+        "project_reports", "export_project_report_markdown", "export_project_report_pdf",
+        "github_webhook", "scan_now", "scan_confirmed_push_change", "scan_dast_now", "check_project_dast_readiness",
+        "configure_dast",
+        "stop_scan_run", "cancel_scan_run", "delete_scan_run", "delete_scan_history",
+        "assign_finding", "project_notifications", "read_all_notifications", "read_notification",
+        "add_finding_comment", "rate_ai_explanation", "update_status",
+        "generate_finding_remediation", "generate_finding_explanation", "ask_ai_about_finding",
+        "assistant_chat", "assistant_chat_history", "assistant_chat_message",
+    }
+    assert expected <= endpoints
+
+
+def test_templates_only_reference_registered_literal_endpoints():
+    """A route extraction must not leave a stale ``url_for`` in a template."""
+    endpoint_names = {rule.endpoint for rule in app.url_map.iter_rules()}
+    references = {}
+    pattern = re.compile(r'''url_for\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']''')
+    for template_path in (Path(__file__).resolve().parents[1] / "templates").glob("*.html"):
+        names = sorted(set(pattern.findall(template_path.read_text(encoding="utf-8"))))
+        if names:
+            references[template_path.name] = names
+    missing = {
+        template: sorted(name for name in names if name not in endpoint_names)
+        for template, names in references.items()
+    }
+    missing = {template: names for template, names in missing.items() if names}
+    assert not missing, f"Template references missing endpoints: {missing}"
+
+
+def test_owner_navigation_and_report_exports_share_the_live_data_flow():
+    """Smoke-test the owner journey most likely to drift during route refactors."""
+    rate_limiter._events.clear()
+    client = app.test_client()
+    client.get("/")
+    token = session_csrf(client)
+    login = client.post("/login", data={
+        "email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token,
+    })
+    assert login.status_code == 302
+
+    db_session = SessionLocal()
+    finding = db_session.query(Finding).join(ScanRun).filter(ScanRun.project_id == 1).first()
+    scan_run = db_session.query(ScanRun).filter_by(project_id=1).first()
+    assert finding and scan_run
+    finding_id, scan_run_id = finding.id, scan_run.id
+    SessionLocal.remove()
+
+    pages = [
+        "/project/1",
+        f"/project/1?scan_detail={scan_run_id}",
+        "/project/1/findings",
+        f"/project/1/findings/{finding_id}",
+        "/project/1/notifications",
+        "/project/1/assistant",
+        "/project/1/dast-inventory",
+        "/project/1/settings",
+        "/project/1/reports",
+    ]
+    for url in pages:
+        response = client.get(url)
+        assert response.status_code == 200, url
+
+    markdown = client.get("/project/1/reports/markdown")
+    assert markdown.status_code == 200
+    assert markdown.mimetype == "text/markdown"
+    assert "Nguồn số liệu" in markdown.get_data(as_text=True)
+    assert "Content-Disposition" in markdown.headers
+
+    pdf = client.get("/project/1/reports/pdf")
+    assert pdf.status_code == 200
+    assert pdf.mimetype == "application/pdf"
+    assert pdf.data.startswith(b"%PDF")
+
+    selected_report = client.get(f"/project/1/reports?run_id={scan_run_id}")
+    assert selected_report.status_code == 200
+    assert "Báo cáo theo lượt quét" in selected_report.get_data(as_text=True)
+    selected_markdown = client.get(f"/project/1/reports/markdown?run_id={scan_run_id}")
+    assert selected_markdown.status_code == 200
+    assert "Nguồn số liệu: evidence của đúng lượt quét đã chọn." in selected_markdown.get_data(as_text=True)
+    selected_pdf = client.get(f"/project/1/reports/pdf?run_id={scan_run_id}")
+    assert selected_pdf.status_code == 200
+    assert selected_pdf.data.startswith(b"%PDF")
+
+
+def test_dast_origin_aggregation_exposes_only_safe_count():
+    finding = Finding(
+        tool="zap",
+        raw_output=json.dumps({
+            "aggregation": {
+                "kind": "origin_configuration", "affected_url_count": 42,
+                "request": "Authorization: should-not-be-exposed",
+            },
+        }),
+    )
+    assert _dast_origin_aggregation(finding) == {
+        "affected_url_count": 42,
+        "note": "Cùng cấu hình HTTP/header được ZAP ghi nhận trên nhiều URL của một origin; SentriAI gộp thành một finding để tránh đếm lặp.",
+    }
+    assert _dast_origin_aggregation(Finding(tool="bandit", raw_output="{}")) is None
 
 
 def test_csrf_blocks_missing_token_and_allows_login_form():
@@ -66,12 +187,87 @@ def test_csrf_blocks_missing_token_and_allows_login_form():
     assert allowed.status_code == 200
 
 
+def test_browser_security_headers_and_authenticated_no_store_policy():
+    client = app.test_client()
+    response = client.get("/login")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert "Strict-Transport-Security" not in response.headers
+
+    client.get("/")
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token,
+    }).status_code == 302
+    protected = client.get("/project/1")
+    assert protected.headers["Cache-Control"] == "no-store"
+
+
+def test_security_deployment_helpers_fail_closed_only_in_production():
+    assert not environment_is_production({"SENTRIAI_ENV": "development"})
+    assert environment_is_production({"SENTRIAI_ENV": "production"})
+    validate_production_secret(None, {"SENTRIAI_ENV": "development"})
+    with pytest.raises(RuntimeError):
+        validate_production_secret("too-short", {"SENTRIAI_ENV": "production"})
+    validate_production_secret("x" * 32, {"SENTRIAI_ENV": "production"})
+    assert "Strict-Transport-Security" in security_response_headers(https_enabled=True)
+
+
+def test_production_rejects_flask_debug():
+    with pytest.raises(RuntimeError, match="FLASK_DEBUG"):
+        validate_production_debug({"SENTRIAI_ENV": "production", "FLASK_DEBUG": "1"})
+    validate_production_debug({"SENTRIAI_ENV": "development", "FLASK_DEBUG": "1"})
+
+
+def test_dast_scan_rejects_a_legacy_target_configuration_before_queueing():
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token,
+    }).status_code == 302
+    db_session = SessionLocal()
+    project = Project(
+        team_id=1, name="Legacy DAST", repo_url="https://github.com/example/legacy",
+        dast_enabled=1, dast_authorized=1, dast_target_url="http://localhost:8000",
+        dast_target_type="web",
+    )
+    db_session.add(project)
+    db_session.commit()
+    project_id = project.id
+    SessionLocal.remove()
+
+    response = client.post(
+        f"/project/{project_id}/scan-dast", data={"_csrf_token": session_csrf(client)},
+        follow_redirects=True,
+    )
+    assert "Cấu hình DAST này thuộc luồng cũ" in response.get_data(as_text=True)
+    assert not SessionLocal().query(ScanRun).filter_by(project_id=project_id).count()
+
+
+def test_public_dast_mode_rejects_hostname_that_resolves_to_private_ip(monkeypatch):
+    monkeypatch.setenv("DAST_ALLOW_PRIVATE_TARGETS", "0")
+    monkeypatch.setattr(
+        "scanning.pipeline.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", ("10.12.0.9", 0))],
+    )
+    with pytest.raises(ScannerError, match="địa chỉ nội bộ"):
+        validate_dast_target("https://scan.example.test")
+
+    monkeypatch.setattr(
+        "scanning.pipeline.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", ("8.8.8.8", 0))],
+    )
+    assert validate_dast_target("https://scan.example.test") == "https://scan.example.test"
+
+
 def test_viewer_cannot_start_scan_even_with_csrf():
     client = app.test_client()
     client.get("/")  # seeds isolated demo database
     token = session_csrf(client)
     login = client.post("/login", data={"email": "gvhd@school.edu.vn", "password": "demo1234", "_csrf_token": token})
     assert login.status_code == 302
+    token = session_csrf(client)
     denied = client.post("/project/1/scan-now", data={"_csrf_token": token})
     assert denied.status_code == 403
 
@@ -110,9 +306,8 @@ def test_dast_inventory_page_shows_only_the_current_project_repository_generatio
         db.delete(current); db.delete(stale); db.commit(); db.close()
 
 
-def test_project_assistant_uses_public_repo_guide_only_for_setup_question(monkeypatch):
-    # Login rate limiting is covered separately. Keep this integration check
-    # independent from the shared in-memory limiter used by earlier UI tests.
+def test_project_assistant_returns_public_run_card_for_setup_question(monkeypatch):
+    # Keep this check independent from the shared login limiter.
     monkeypatch.setattr("app.rate_limiter", MemoryRateLimiter())
     client = app.test_client()
     client.get("/")
@@ -122,24 +317,26 @@ def test_project_assistant_uses_public_repo_guide_only_for_setup_question(monkey
     with client.session_transaction() as flask_session:
         token = flask_session["_csrf_token"]
 
-    monkeypatch.setattr("app.cached_repository_setup_context", lambda _url: "REPO GUIDE: npm run dev")
+    monkeypatch.setattr("app.cached_repository_setup_run_card", lambda _url: "RUN CARD: npm.cmd run dev")
     page = client.get("/project/1/assistant")
     assert page.status_code == 200
     assert "Hướng dẫn clone &amp; chạy repo" in page.get_data(as_text=True)
 
-    def fake_model(prompt):
-        assert "REPO GUIDE: npm run dev" in prompt
-        assert "YÊU CẦU HỆ THỐNG KHI HỎI VỀ CLONE/CHẠY REPOSITORY" in prompt
-        return "Hướng dẫn dựa trên metadata GitHub."
-
-    monkeypatch.setattr("app.generate_gemini_text", fake_model)
+    monkeypatch.setattr("app.generate_gemini_text", lambda _prompt: pytest.fail("Run Card must bypass Gemini"))
     response = client.post(
         "/project/1/assistant/chat",
         json={"message": "Hãy hướng dẫn clone và chạy repository này"},
         headers={"X-CSRF-Token": token},
     )
     assert response.status_code == 200
-    assert response.get_json()["answer"] == "Hướng dẫn dựa trên metadata GitHub."
+    assert response.get_json()["answer"] == "RUN CARD: npm.cmd run dev"
+    assert response.get_json()["source"] == "repository_run_card"
+
+
+def test_public_runtime_answer_never_falls_back_to_a_guessed_command(monkeypatch):
+    project = Project(name="runtime", repo_url="https://github.com/acme/shop")
+    monkeypatch.setattr("app.cached_repository_setup_run_card", lambda _url: "RUN CARD")
+    assert _public_runtime_setup_answer(project, "Hướng dẫn chạy project") == "RUN CARD"
 
 
 def test_owner_cannot_enable_dast_without_explicit_authorization():
@@ -175,30 +372,68 @@ def test_owner_cannot_add_backend_without_explicit_origin_authorization():
     assert not SessionLocal().get(Project, 1).dast_extra_origin
 
 
-def test_owner_can_save_oauth2_password_dast_configuration():
+def test_owner_can_save_automatically_detected_oauth2_dast_configuration(monkeypatch):
     client = app.test_client()
     client.get("/")
     token = session_csrf(client)
     client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
     with client.session_transaction() as flask_session:
         token = flask_session["_csrf_token"]
+    monkeypatch.setattr("app.detect_dast_auth_configuration", lambda *_args, **_kwargs: {
+        "mode": "oauth2_password", "login_url": "http://localhost:8000/auth/token",
+        "username_field": "username", "password_field": "password",
+        "csrf_field": "", "extra_fields": "", "token_path": "access_token",
+        "header_name": "Authorization", "header_prefix": "Bearer ",
+        "label": "OAuth2 Password Flow", "reason": "test",
+    })
     response = client.post("/project/1/dast", data={
         "_csrf_token": token, "dast_enabled": "1", "scan_consent": "1",
         "dast_target_url": "http://localhost:8000", "dast_target_type": "auto",
         "dast_profile": "active", "active_scan_consent": "1", "dast_scan_preset": "demo",
-        "dast_auth_enabled": "1", "dast_auth_mode": "oauth2_password",
-        "dast_auth_login_url": "http://localhost:8000/auth/login",
+        "dast_auth_enabled": "1",
+        "dast_auth_login_url": "http://localhost:8000/auth/token",
         "dast_auth_verify_url": "http://localhost:8000/auth/me",
         "dast_auth_username": "demo-user", "dast_auth_password": "demo-password",
-        "dast_auth_username_field": "username", "dast_auth_password_field": "password",
-        "dast_auth_token_path": "access_token", "dast_auth_header_name": "Authorization",
-        "dast_auth_header_prefix": "Bearer ",
     }, follow_redirects=True)
     assert response.status_code == 200
     project = SessionLocal().get(Project, 1)
     assert project.dast_auth_mode == "oauth2_password"
     assert project.dast_auth_token_path == "access_token"
     assert decrypt_secret(project.dast_auth_password_enc) == "demo-password"
+
+
+def test_owner_can_save_automatically_detected_form_submit_field(monkeypatch):
+    # Isolate the process-global login throttling test.
+    rate_limiter._events.clear()
+    try:
+        client = app.test_client()
+        client.get("/")
+        token = session_csrf(client)
+        client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
+        with client.session_transaction() as flask_session:
+            token = flask_session["_csrf_token"]
+        monkeypatch.setattr("app.detect_dast_auth_configuration", lambda *_args, **_kwargs: {
+            "mode": "form", "login_url": "http://localhost:8000/app/login.php",
+            "username_field": "email", "password_field": "password",
+            "csrf_field": "", "extra_fields": "login=", "token_path": "token",
+            "header_name": "Authorization", "header_prefix": "Bearer ",
+            "label": "Form POST", "reason": "test",
+        })
+        response = client.post("/project/1/dast", data={
+            "_csrf_token": token, "dast_enabled": "1", "scan_consent": "1",
+            "dast_target_url": "http://localhost:8000/app/", "dast_target_type": "auto",
+            "dast_profile": "baseline", "dast_scan_preset": "balanced",
+            "dast_auth_enabled": "1",
+            "dast_auth_login_url": "http://localhost:8000/app/login.php",
+            "dast_auth_verify_url": "http://localhost:8000/app/dashboard.php",
+            "dast_auth_username": "demo-user", "dast_auth_password": "demo-password",
+        }, follow_redirects=True)
+        assert response.status_code == 200
+        project = SessionLocal().get(Project, 1)
+        assert project.dast_auth_mode == "form"
+        assert project.dast_auth_extra_fields == "login="
+    finally:
+        rate_limiter._events.clear()
 
 
 def test_rate_limiter_window():
@@ -237,13 +472,62 @@ def test_project_ai_receives_only_non_secret_dast_context():
                            {"method": "GET", "path": "/login", "file": "src/app/login/page.tsx"},
                            {"method": "GET", "path": "/app", "file": "src/app/app/page.tsx"},
                        ]}}))
-    session.add(code_run); session.commit()
+    session.add_all([
+        code_run,
+        DastEndpointInventory(
+            project_id=project.id, repository_generation=project.repository_generation,
+            origin_scope="target", target_key="http://localhost:3000", method="GET", path="/app",
+            source_dast=1, observed_by_zap=1, seed_eligible=1,
+        ),
+        DastEndpointInventory(
+            project_id=project.id, repository_generation=project.repository_generation,
+            origin_scope="target", target_key="http://localhost:3000", method="POST", path="/orders",
+            source_code=1,
+        ),
+        ScanRun(
+            project_id=project.id, repository_generation=project.repository_generation,
+            scan_scope="dast", status="failed", scan_profile="active",
+            error_message="Authorization: private-token\\nTarget preflight failed",
+        ),
+    ])
+    session.commit()
 
     context = _ai_dast_context(session, project)
     assert "/login" in context and "/app" in context
     assert "person@example.test" not in context and "never-share-this" not in context
+    assert "Endpoint inventory DAST: 2 endpoint" in context
+    assert "private-token" not in context
     prompt = chat_prompt(project, "", [], "Hướng dẫn DAST", context)
     assert "/login" in prompt and "Không cung cấp hoặc suy luận credential/token" in prompt
+    assert "Đã xác minh" in prompt and "Bước tiếp theo" in prompt
+
+
+def test_project_assistant_returns_local_manifest_commands_without_gemini():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Runtime guide"), name="runtime", repo_url="unused")
+    session.add(project); session.commit()
+    readiness = {
+        "version": 1,
+        "methods": [{
+            "kind": "node", "label": "Node.js (npm)", "source": "package.json",
+            "setup_command": "npm ci", "command": "npm run dev",
+        }],
+        "requirements": [],
+        "runtime_candidates": [{"url": "http://localhost:3000", "source": "package.json · script dev"}],
+    }
+    session.add(ScanRun(project_id=project.id, repository_generation=project.repository_generation,
+                        scan_scope="code", status="completed",
+                        code_coverage_json=json.dumps({"runtime_readiness": readiness})))
+    session.commit()
+
+    answer = _local_runtime_setup_answer(session, project, "Cho mình lệnh chạy dự án")
+
+    assert "```powershell\nnpm.cmd ci\n```" in answer
+    assert "```powershell\nnpm.cmd run dev\n```" in answer
+    assert "http://localhost:3000" in answer
+    assert _local_runtime_setup_answer(session, project, "Finding này có ảnh hưởng gì?") is None
 
 
 def test_scan_display_number_starts_at_one_for_each_project():
@@ -280,8 +564,7 @@ def test_overview_renders_new_inventory_and_openapi_evidence():
     db = SessionLocal()
     code = db.query(ScanRun).filter_by(project_id=1, scan_scope="code").order_by(ScanRun.created_at.desc()).first()
     original = code.code_coverage_json
-    # Route priority is only permitted for a Semgrep finding whose persisted
-    # scanner payload can be verified.
+    # Route priority requires verifiable Semgrep evidence.
     next(finding for finding in code.findings if finding.tool == "semgrep").raw_output = json.dumps({"extra": {"severity": "CRITICAL"}})
     code.code_coverage_json = json.dumps({"total": 3, "truncated": False, "excludes": [],
         "counts": {"bandit": {"tool ghi nhận file": 1}},
@@ -332,7 +615,7 @@ def test_overview_renders_new_inventory_and_openapi_evidence():
         assert 'data-inventory-osv-scanner="unknown"' in code_body
         assert 'data-inventory-bandit="not_scanned" data-inventory-semgrep="not_scanned" data-inventory-osv-scanner="recorded"' in code_body
         assert 'data-inventory-bandit="error" data-inventory-semgrep="unknown"' in code_body
-        assert "Tool bỏ qua / ngoài phạm vi" in code_body
+        assert "File cần kiểm tra thêm" in code_body
         assert "Chi tiết từ bandit:" in code_body
         assert "syntax error &lt;parser&gt;" in code_body
         assert "Không có chi tiết lỗi được lưu cho lượt quét này." in code_body
@@ -396,7 +679,7 @@ def test_overview_compares_completed_dast_and_separates_information():
     db.add_all([before, after]); db.commit()
     try:
         body = client.get("/project/1").get_data(as_text=True)
-        assert "1 cảnh báo bảo mật · 1 thông tin" in body
+        assert "1 rủi ro bảo mật · 1 thông tin" in body
         assert "Thông tin đối chiếu cấu hình ZAP" not in body
         body = client.get(f"/project/1?scan_detail={after.id}").get_data(as_text=True)
         assert f"So finding với lượt #{before.id}: 1 trùng · +1 / -0" in body
@@ -455,6 +738,28 @@ def test_form_auth_context_adds_csrf_placeholder_only_when_configured(tmp_path):
     assert "sentriai-csrf-placeholder" not in Path(context_path).read_text(encoding="utf-8")
 
 
+def test_form_auth_context_supports_non_secret_submit_field_and_rejects_ambiguous_input(tmp_path):
+    taaza_auth = {
+        "login_url": "http://host.docker.internal:8001/new-login.php",
+        "username": "test@example.org", "password": "not-printed",
+        "username_field": "email", "password_field": "password",
+        "extra_fields": "login=",
+    }
+    context_path = _write_zap_form_auth_context(
+        str(tmp_path), "http://host.docker.internal:8001", taaza_auth,
+    )
+    rendered = Path(context_path).read_text(encoding="utf-8")
+    assert "login=" in rendered
+
+    plan = {"env": {"contexts": [{}]}}
+    _configure_form_plan(plan, taaza_auth["login_url"], taaza_auth)
+    assert plan["env"]["contexts"][0]["authentication"]["parameters"]["loginRequestBody"].endswith("&login=")
+    with pytest.raises(ScannerError, match="dòng 1"):
+        parse_dast_form_extra_fields("not-a-pair")
+    with pytest.raises(ScannerError, match="bị lặp"):
+        parse_dast_form_extra_fields("login=\nlogin=1")
+
+
 def test_api_jwt_auth_reads_nested_token_without_logging_credentials(monkeypatch):
     class FakeResponse:
         status_code = 200
@@ -472,7 +777,7 @@ def test_api_jwt_auth_reads_nested_token_without_logging_credentials(monkeypatch
         captured["json"] = kwargs["json"]
         return FakeResponse()
 
-    monkeypatch.setattr("pipeline.requests.post", fake_post)
+    monkeypatch.setattr("scanning.pipeline.requests.post", fake_post)
     header_name, header_value = _get_api_auth_header({
         "login_url": "http://localhost:3000/rest/user/login",
         "username": "test@example.org", "password": "not-printed",
@@ -502,7 +807,7 @@ def test_oauth2_password_auth_uses_standard_form_grant(monkeypatch):
         captured.update(kwargs)
         return FakeResponse()
 
-    monkeypatch.setattr("pipeline.requests.post", fake_post)
+    monkeypatch.setattr("scanning.pipeline.requests.post", fake_post)
     header_name, header_value = _get_api_auth_header({
         "mode": "oauth2_password", "login_url": "http://localhost:8000/auth/login",
         "username": "demo", "password": "not-printed",
@@ -520,7 +825,7 @@ def test_api_jwt_auth_reports_rejected_test_account(monkeypatch):
     class RejectedResponse:
         status_code = 401
 
-    monkeypatch.setattr("pipeline.requests.post", lambda *_args, **_kwargs: RejectedResponse())
+    monkeypatch.setattr("scanning.pipeline.requests.post", lambda *_args, **_kwargs: RejectedResponse())
     with pytest.raises(Exception, match="HTTP 401"):
         _get_api_auth_header({
             "login_url": "http://localhost:3000/rest/user/login",
@@ -545,7 +850,7 @@ def test_json_scanner_accepts_a_warning_prefix(monkeypatch):
         stdout = "WARNING: deprecated option\n{\"results\": [{\"id\": \"B101\"}]}"
         stderr = ""
 
-    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: Result())
+    monkeypatch.setattr("scanning.pipeline.subprocess.run", lambda *args, **kwargs: Result())
     assert _run_json_command(["bandit"], "Bandit", 1)["results"][0]["id"] == "B101"
 
 
@@ -555,7 +860,7 @@ def test_json_scanner_keeps_a_safe_diagnostic_when_output_is_invalid(monkeypatch
         stdout = "not-json"
         stderr = "SyntaxError: invalid syntax in demo.py"
 
-    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: Result())
+    monkeypatch.setattr("scanning.pipeline.subprocess.run", lambda *args, **kwargs: Result())
     with pytest.raises(Exception, match="SyntaxError"):
         _run_json_command(["bandit"], "Bandit", 1)
 
@@ -565,6 +870,145 @@ def test_ai_context_redacts_jwt_and_private_key():
     rendered = redact_sensitive_text(value)
     assert "PRIVATE KEY" not in rendered
     assert "[REDACTED_JWT]" in rendered
+
+
+def test_ai_redaction_covers_quoted_json_keys_and_common_provider_secrets():
+    samples = {
+        'password = "hunter2secret"': "hunter2secret",
+        '{"password": "json-secret-123"}': "json-secret-123",
+        'SECRET_KEY = "dev-key-12345"': "dev-key-12345",
+        'google="AIza' + "A" * 35 + '"': "AIza" + "A" * 35,
+        'aws="AKIA' + "A" * 16 + '"': "AKIA" + "A" * 16,
+        "DATABASE_URL=postgresql://user:database-pass@db.example/test": "database-pass",
+    }
+    for raw, leaked_value in samples.items():
+        assert leaked_value not in redact_sensitive_text(raw)
+        assert "[REDACTED" in redact_sensitive_text(raw)
+
+
+def test_gemini_quota_error_is_safe_and_not_retried(monkeypatch):
+    class QuotaError(Exception):
+        status_code = 429
+
+    calls = []
+
+    class Client:
+        class models:
+            @staticmethod
+            def generate_content(**_kwargs):
+                calls.append(True)
+                raise QuotaError("429 quota: should never be shown to a user")
+
+    monkeypatch.setattr("services.ai_service._gemini_client", lambda: Client())
+    with pytest.raises(Exception) as raised:
+        generate_gemini_text('password = "do-not-send"')
+    assert len(calls) == 1
+    assert "quota" in str(raised.value).lower()
+    assert "do-not-send" not in str(raised.value)
+
+
+def test_gemini_quota_is_shared_by_chat_finding_and_remediation(monkeypatch):
+    """Only provider-bound requests consume the common hourly allowance."""
+    monkeypatch.setattr("app.AI_HOURLY_REQUEST_LIMIT", 3)
+    db = SessionLocal()
+    user = db.query(User).filter_by(email="ddung@student.edu.vn").first()
+    assert user is not None
+    db.query(AIUsageEvent).filter_by(project_id=1, user_id=user.id).delete()
+    db.commit()
+    try:
+        assert _reserve_gemini_request(db, 1, user.id, "chat")
+        assert _reserve_gemini_request(db, 1, user.id, "finding_question")
+        assert _reserve_gemini_request(db, 1, user.id, "remediation_detail")
+        assert not _reserve_gemini_request(db, 1, user.id, "remediation_quick")
+        assert [event.action for event in db.query(AIUsageEvent).filter_by(
+            project_id=1, user_id=user.id,
+        ).order_by(AIUsageEvent.id)] == ["chat", "finding_question", "remediation_detail"]
+    finally:
+        db.query(AIUsageEvent).filter_by(project_id=1, user_id=user.id).delete()
+        db.commit()
+        db.close()
+
+
+def test_assistant_history_redacts_accidentally_pasted_password(monkeypatch):
+    monkeypatch.setattr("app.rate_limiter", MemoryRateLimiter())
+    monkeypatch.setattr("app.generate_gemini_text", lambda _prompt: "Trả lời có căn cứ.")
+    client = app.test_client()
+    client.get("/")
+    token = session_csrf(client)
+    client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
+    with client.session_transaction() as flask_session:
+        token = flask_session["_csrf_token"]
+    response = client.post(
+        "/project/1/assistant/chat", json={"message": 'Giúp với password = "not-for-history"'},
+        headers={"X-CSRF-Token": token},
+    )
+    assert response.status_code == 200
+    db = SessionLocal()
+    try:
+        saved = (db.query(AIChatMessage).filter_by(project_id=1, role="user")
+                 .order_by(AIChatMessage.created_at.desc()).first())
+        assert "not-for-history" not in saved.content
+        assert "[REDACTED]" in saved.content
+    finally:
+        db.close()
+
+
+def test_ai_explanation_migration_adds_reuse_hash_to_existing_database():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE ai_explanation_versions (id INTEGER PRIMARY KEY, response TEXT)"))
+    migrate_schema(engine)
+    with engine.connect() as connection:
+        columns = {row[1] for row in connection.execute(text("PRAGMA table_info(ai_explanation_versions)"))}
+        indexes = {row[1] for row in connection.execute(text("PRAGMA index_list(ai_explanation_versions)"))}
+    assert "input_hash" in columns
+    assert "ix_ai_explanation_versions_input_hash" in indexes
+
+
+def test_remediation_reuses_verified_matching_evidence_without_gemini(monkeypatch):
+    monkeypatch.setattr("app.rate_limiter", MemoryRateLimiter())
+    client = app.test_client()
+    client.get("/")
+    token = session_csrf(client)
+    client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
+    with client.session_transaction() as flask_session:
+        token = flask_session["_csrf_token"]
+
+    db = SessionLocal()
+    project = db.get(Project, 1)
+    run = ScanRun(project_id=project.id, repository_generation=project.repository_generation,
+                  scan_scope="code", status="completed")
+    db.add(run); db.flush()
+    finding = Finding(scan_run_id=run.id, tool="bandit", severity="high", title="Hardcoded password",
+                      file_path="app.py", line_number=4, fingerprint="cache-test-finding",
+                      raw_output=json.dumps({"issue_severity": "HIGH"}), code_snippet="password = 'fixture'")
+    db.add(finding); db.commit()
+    finding_id = finding.id
+    calls = []
+
+    def fake_remediation(finding_arg, mode, *, prepared):
+        calls.append((finding_arg.id, mode))
+        _prompt, evidence, _hash = prepared
+        return "Khắc phục theo [E1].", evidence, {"verified": True, "cited_ids": ["E1"]}
+
+    monkeypatch.setattr("app.generate_grounded_remediation", fake_remediation)
+    try:
+        first = client.post(
+            f"/project/1/findings/{finding_id}/ai-remediation",
+            data={"mode": "quick", "_csrf_token": token}, follow_redirects=False,
+        )
+        second = client.post(
+            f"/project/1/findings/{finding_id}/ai-remediation",
+            data={"mode": "quick", "_csrf_token": token}, follow_redirects=False,
+        )
+        assert first.status_code == 302 and second.status_code == 302
+        assert calls == [(finding_id, "quick")]
+        versions = db.query(AIExplanationVersion).filter_by(finding_id=finding_id, mode="quick").all()
+        assert len(versions) == 2
+        assert all(version.input_hash and version.citation_verified == 1 for version in versions)
+    finally:
+        db.query(AIExplanationVersion).filter_by(finding_id=finding_id).delete()
+        db.delete(finding); db.delete(run); db.commit(); db.close()
 
 
 def test_scanner_guidance_is_deterministic_for_dependency_cve():
@@ -599,6 +1043,26 @@ def test_grounded_ai_evidence_pack_and_citation_validation():
     assert invalid["invalid_ids"] == ["E99"]
 
 
+def test_remediation_cache_input_is_stable_and_uses_redacted_evidence():
+    class FindingStub:
+        tool = "bandit"
+        severity = "high"
+        rule_id = "B105"
+        file_path = "app.py"
+        line_number = 12
+        title = "Hardcoded password"
+        fingerprint = "stable-fingerprint"
+        code_snippet = 'password = "never-send-this"'
+        raw_output = ""
+
+    first = remediation_request_bundle(FindingStub(), "quick")
+    second = remediation_request_bundle(FindingStub(), "quick")
+    prompt, evidence, request_hash = first
+    assert request_hash == second[2] and len(request_hash) == 64
+    assert "never-send-this" not in prompt
+    assert "never-send-this" not in json.dumps(evidence)
+
+
 def test_sca_ai_evidence_can_include_bounded_official_osv_snapshot(monkeypatch):
     class Response:
         status_code = 200
@@ -617,13 +1081,13 @@ def test_sca_ai_evidence_can_include_bounded_official_osv_snapshot(monkeypatch):
         code_snippet = ""
         raw_output = "{}"
 
-    monkeypatch.setattr("ai_service.requests.get", lambda *args, **kwargs: Response())
+    monkeypatch.setattr("services.ai_service.requests.get", lambda *args, **kwargs: Response())
     pack = finding_evidence_pack(FindingStub(), include_official_advisory=True)
     assert any(source["label"].startswith("Snapshot advisory") for source in pack["sources"])
     assert any("Official summary" in source["content"] for source in pack["sources"])
 
 
-def test_grounded_ai_retries_when_first_answer_has_no_citation(monkeypatch):
+def test_grounded_ai_rejects_missing_citation_without_second_provider_call(monkeypatch):
     class FindingStub:
         tool = "bandit"
         rule_id = "B105"
@@ -634,11 +1098,157 @@ def test_grounded_ai_retries_when_first_answer_has_no_citation(monkeypatch):
         code_snippet = "password = 'demo'"
         raw_output = ""
 
-    replies = iter(["Không có citation.", "Nhận định dựa trên [E1] và [E2]."])
-    monkeypatch.setattr("ai_service.generate_gemini_text", lambda _prompt: next(replies))
-    answer, _pack, check = generate_grounded_finding_analysis(FindingStub())
-    assert answer.endswith("[E1] và [E2].")
-    assert check["verified"] is True
+    calls = []
+    monkeypatch.setattr("services.ai_service.generate_gemini_text", lambda _prompt: calls.append(True) or "Không có citation.")
+    with pytest.raises(Exception, match="không tự gọi lại lần hai"):
+        generate_grounded_finding_analysis(FindingStub())
+    assert len(calls) == 1
+
+
+def test_remediation_prompts_are_action_first_and_evidence_gated():
+    class FindingStub:
+        tool = "bandit"
+        rule_id = "B105"
+        severity = "high"
+        file_path = "app.py"
+        line_number = 12
+        title = "Possible hardcoded password"
+        code_snippet = "password = 'demo'"
+        raw_output = ""
+
+    evidence = finding_evidence_pack(FindingStub())
+    quick = grounded_remediation_prompt(FindingStub(), evidence, "quick")
+    detail = grounded_remediation_prompt(FindingStub(), evidence, "detail")
+
+    assert "## Việc cần làm trước" in quick
+    assert "không viết diff" in quick
+    assert "## Kế hoạch khắc phục ưu tiên" in detail
+    assert "Không đủ context để tạo diff an toàn." in detail
+    assert "OSV-Scanner" in detail and "OWASP ZAP" in detail
+
+
+def test_grounded_remediation_rejects_missing_citation_without_second_provider_call(monkeypatch):
+    class FindingStub:
+        tool = "bandit"
+        rule_id = "B105"
+        severity = "high"
+        file_path = "app.py"
+        line_number = 12
+        title = "Possible hardcoded password"
+        code_snippet = "password = 'demo'"
+        raw_output = ""
+
+    calls = []
+    monkeypatch.setattr("services.ai_service.generate_gemini_text", lambda _prompt: calls.append(True) or "Không có citation.")
+    with pytest.raises(Exception, match="không tự gọi lại lần hai"):
+        generate_grounded_remediation(FindingStub(), "quick")
+    assert len(calls) == 1
+
+
+def test_project_assistant_uses_bounded_contracts_for_summary_plan_and_diff_review():
+    class ProjectStub:
+        name = "assistant contracts"
+
+    scan_context = "Code Scan · finding evidence-backed=2 (high=1, low=1)."
+    summary = chat_prompt(
+        ProjectStub(), "- [high] semgrep: issue", [], "Hãy tóm tắt lần quét gần nhất", "", scan_context,
+    )
+    plan = chat_prompt(
+        ProjectStub(), "- [high] semgrep: issue", [], "Lập kế hoạch ưu tiên sửa", "", scan_context,
+    )
+    review = chat_prompt(
+        ProjectStub(), "- [high] semgrep: issue", [], "Review diff sau sửa", "", scan_context,
+    )
+
+    assert "YÊU CẦU TÁC VỤ: TÓM TẮT LẦN QUÉT" in summary
+    assert "YÊU CẦU TÁC VỤ: KẾ HOẠCH KHẮC PHỤC" in plan
+    assert "YÊU CẦU TÁC VỤ: REVIEW DIFF SAU SỬA" in review
+    assert "Code Scan · finding evidence-backed=2" in summary
+
+
+def test_project_assistant_defaults_to_a_compact_answer_but_expands_on_explicit_request():
+    class ProjectStub:
+        name = "assistant concise"
+
+    compact_prompt = chat_prompt(ProjectStub(), "", [], "DAST đang cần làm gì?")
+    detailed_prompt = chat_prompt(ProjectStub(), "", [], "Giải thích chi tiết DAST đang cần làm gì?")
+    long_answer = ("Một câu trả lời dài. " * 300).strip()
+
+    assert "PHONG CÁCH TRẢ LỜI MẶC ĐỊNH" in compact_prompt
+    assert "tối đa khoảng 180 từ" in compact_prompt
+    assert "Người dùng đã yêu cầu chi tiết" in detailed_prompt
+    compact_answer = compact_assistant_reply("DAST đang cần làm gì?", long_answer)
+    assert len(compact_answer) < len(long_answer)
+    assert "Đã rút gọn" in compact_answer
+    assert compact_assistant_reply("Giải thích chi tiết", long_answer) == long_answer
+
+
+def test_project_assistant_uses_non_conclusive_contract_for_reappeared_finding():
+    class ProjectStub:
+        name = "assistant contracts"
+
+    prompt = chat_prompt(
+        ProjectStub(), "- [high] bandit: issue", [],
+        "Finding tái xuất sau khi đã xác nhận fix, giải thích giúp mình", "",
+    )
+    assert "FINDING TÁI XUẤT SAU FIX" in prompt
+    assert "không được kết luận bản vá thất bại" in prompt
+
+
+def test_manual_fixed_reappearance_requires_same_repository_generation_and_completed_evidence():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    now = datetime.now(timezone.utc)
+    user = User(name="Owner", email="owner@example.test", password_hash="x")
+    project = Project(team=Team(name="team"), name="project", repo_url="unused", repository_generation=2)
+    session.add_all([user, project]); session.flush()
+    old_run = ScanRun(project_id=project.id, repository_generation=2, status="completed",
+                      scan_scope="code", created_at=now)
+    current_run = ScanRun(project_id=project.id, repository_generation=2, status="completed",
+                          scan_scope="code", created_at=now + timedelta(minutes=2))
+    session.add_all([old_run, current_run]); session.flush()
+    raw = json.dumps({"issue_severity": "HIGH"})
+    prior = Finding(scan_run_id=old_run.id, tool="bandit", severity="high", status="fixed",
+                    title="same", fingerprint="same-fingerprint", raw_output=raw)
+    current = Finding(scan_run_id=current_run.id, tool="bandit", severity="high", status="new",
+                      title="same", fingerprint="same-fingerprint", raw_output=raw)
+    session.add_all([prior, current]); session.flush()
+    session.add(FindingStatusLog(finding_id=prior.id, changed_by=user.id, old_status="new",
+                                 new_status="fixed", changed_at=now + timedelta(minutes=1)))
+    session.commit()
+
+    event = _manual_fixed_reappearance(session, current)
+    assert event is not None
+    assert event["prior"].id == prior.id
+
+    # Ignore matching fingerprints from old repositories.
+    current_run.repository_generation = 3
+    session.commit()
+    assert _manual_fixed_reappearance(session, current) is None
+
+
+def test_diff_ignores_previous_repository_generation():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="team"), name="project", repo_url="unused", repository_generation=2)
+    session.add(project); session.flush()
+    old_run = ScanRun(project_id=project.id, repository_generation=1, status="completed")
+    current_run = ScanRun(project_id=project.id, repository_generation=2, status="completed")
+    session.add_all([old_run, current_run]); session.flush()
+    old_run.created_at = datetime.now(timezone.utc)
+    current_run.created_at = old_run.created_at + timedelta(seconds=1)
+    session.add_all([
+        Finding(scan_run_id=old_run.id, tool="bandit", severity="high", status="new", title="old", fingerprint="same"),
+        Finding(scan_run_id=current_run.id, tool="bandit", severity="high", status="new", title="current", fingerprint="same"),
+    ])
+    session.commit()
+
+    result = diff_latest_two_runs(session, project.id)
+    assert [finding.title for finding in result["new"]] == ["current"]
+    assert result["unchanged"] == []
+    assert result["comparison_status"] == "first_completed_run"
 
 
 def test_osv_dependency_location_points_to_package_lock_version(tmp_path):
@@ -681,6 +1291,7 @@ def test_diff_never_marks_missing_finding_fixed_automatically():
     result = diff_latest_two_runs(session, project.id)
     assert [finding.fingerprint for finding in result["new"]] == ["new"]
     assert [finding.fingerprint for finding in result["fixed"]] == ["old"]
+    assert result["comparison_status"] == "comparable"
     apply_diff_to_status(session, project.id, user.id)
     assert session.get(Finding, old.id).status == "new"
 
@@ -742,15 +1353,250 @@ def test_combined_report_keeps_each_scan_stream_and_exports_cleanly():
     assert data["unverified_finding_count"] == 1
     assert len(data["latest_dast_runs"]) == 2
     markdown = project_report_markdown(project, data)
-    assert "## 0. Nguồn số liệu" in markdown
+    assert "## 1. Nguồn số liệu" in markdown
     assert "Code Scan · Lượt #1" in markdown
     assert "DAST Baseline · Lượt #2" in markdown
     assert "DAST Active · Lượt #3" in markdown
+    assert markdown.count("Trạng thái: completed") == 3
     assert "Lần quét dùng làm số liệu" not in markdown
     assert "Đã loại 1 bản ghi thiếu raw output scanner" in markdown
 
     pdf = project_report_pdf(project, data)
     assert pdf.startswith(b"%PDF")
+
+
+def test_changed_file_report_exports_only_the_selected_commit_evidence():
+    """A narrow push report must not silently mix global Code Scan or DAST data."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Changed report team"), name="Changed report",
+                      repo_url="https://github.com/example/changed-report")
+    session.add(project)
+    session.flush()
+    now = datetime.now(timezone.utc)
+    full_run = ScanRun(project_id=project.id, status="completed", scan_scope="code", scan_profile="code",
+                       scan_mode="full", created_at=now)
+    changed_run = ScanRun(project_id=project.id, status="completed", scan_scope="code", scan_profile="code",
+                          scan_mode="changed", code_scan_include_paths="src/new.py\n.env.example",
+                          created_at=now + timedelta(seconds=1))
+    dast_run = ScanRun(project_id=project.id, status="completed", scan_scope="dast", scan_profile="baseline",
+                       created_at=now + timedelta(seconds=2))
+    session.add_all([full_run, changed_run, dast_run])
+    session.flush()
+    session.add_all([
+        Finding(scan_run_id=full_run.id, tool="semgrep", severity="high", title="Older full issue",
+                fingerprint="report-full", raw_output=json.dumps({"extra": {"severity": "ERROR"}})),
+        Finding(scan_run_id=changed_run.id, tool="semgrep", severity="medium", title="New pushed issue",
+                file_path="src/new.py", fingerprint="report-changed",
+                raw_output=json.dumps({"extra": {"severity": "WARNING"}})),
+        Finding(scan_run_id=dast_run.id, tool="zap", severity="low", title="Unrelated DAST issue",
+                fingerprint="report-dast", raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all", changed_run.id)
+    assert data["report_mode"] == "selected_run"
+    assert data["is_incremental"] is True
+    assert data["selected_run"].id == changed_run.id
+    assert data["latest_code_run"].id == changed_run.id
+    assert data["latest_dast_runs"] == []
+    assert [run.id for run in data["recent_runs"]] == [changed_run.id]
+    assert [finding.title for finding in data["latest_findings"]] == ["New pushed issue"]
+    assert "Older full issue" not in project_report_markdown(project, data)
+    markdown = project_report_markdown(project, data)
+    assert "# Báo cáo Code Scan phần thay đổi" in markdown
+    assert "src/new.py, .env.example" in markdown
+    assert "Unrelated DAST issue" not in markdown
+    assert project_report_pdf(project, data).startswith(b"%PDF")
+
+
+def test_report_history_keeps_real_runs_instead_of_a_synthetic_trend():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Report history"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    code = ScanRun(project_id=project.id, status="completed", scan_scope="code", scan_profile="code")
+    dast = ScanRun(project_id=project.id, status="partial", scan_scope="dast", scan_profile="baseline")
+    session.add_all([code, dast]); session.flush()
+    session.add_all([
+        Finding(scan_run_id=code.id, tool="semgrep", severity="medium", title="Code", fingerprint="report-history-code",
+                raw_output=json.dumps({"extra": {"severity": "WARNING"}})),
+        Finding(scan_run_id=dast.id, tool="zap", severity="low", title="DAST", fingerprint="report-history-dast",
+                raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+    assert "trend" not in data
+    assert [run.id for run in data["recent_runs"]] == [dast.id, code.id]
+    assert data["recent_run_counts"][dast.id] == 1
+    assert data["recent_run_evidence_counts"][code.id] == 1
+    markdown = project_report_markdown(project, data)
+    assert "DAST Baseline" in markdown
+    assert "Trạng thái: partial" in markdown
+
+
+def test_combined_report_deduplicates_dast_evidence_and_ignores_old_repository_generation():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Report team"), name="Report project", repo_url="unused",
+                      repository_generation=2)
+    session.add(project); session.flush()
+    now = datetime.now(timezone.utc)
+    stale_code = ScanRun(project_id=project.id, repository_generation=1, status="completed",
+                         scan_scope="code", scan_profile="code", created_at=now)
+    code = ScanRun(project_id=project.id, repository_generation=2, status="completed",
+                   scan_scope="code", scan_profile="code", created_at=now + timedelta(seconds=1))
+    baseline = ScanRun(project_id=project.id, repository_generation=2, status="completed",
+                       scan_scope="dast", scan_profile="baseline", created_at=now + timedelta(seconds=2))
+    active = ScanRun(project_id=project.id, repository_generation=2, status="completed",
+                     scan_scope="dast", scan_profile="active", created_at=now + timedelta(seconds=3))
+    session.add_all([stale_code, code, baseline, active]); session.flush()
+    session.add_all([
+        Finding(scan_run_id=stale_code.id, tool="semgrep", severity="high", title="Old repo row",
+                fingerprint="old", raw_output=json.dumps({"extra": {"severity": "ERROR"}})),
+        Finding(scan_run_id=code.id, tool="semgrep", severity="high", title="Current repo row",
+                fingerprint="current", raw_output=json.dumps({"extra": {"severity": "ERROR"}})),
+        Finding(scan_run_id=baseline.id, tool="zap", severity="low",
+                title='X-Content-Type-Options Header Missing', file_path="http://example.test/a",
+                rule_id="10021", fingerprint="old-style-path-a",
+                raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+        Finding(scan_run_id=active.id, tool="zap", severity="low",
+                title='X-Content-Type-Options Header Missing', file_path="http://example.test/b",
+                rule_id="10021", fingerprint="old-style-path-b",
+                raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+
+    assert data["total_findings"] == 2
+    assert data["deduplicated_dast_evidence_count"] == 1
+    assert {finding.title for finding in data["latest_findings"]} == {
+        "Current repo row", 'X-Content-Type-Options Header Missing',
+    }
+    assert {run.id for run in data["latest_dast_runs"]} == {baseline.id, active.id}
+
+
+def test_consolidated_report_never_mixes_dast_targets():
+    """The current project target defines the DAST evidence shown together."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Target isolation"), name="project", repo_url="unused",
+                      dast_target_url="https://current.example")
+    session.add(project); session.flush()
+    now = datetime.now(timezone.utc)
+    current = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                      scan_profile="active", dast_target_snapshot="https://current.example",
+                      created_at=now)
+    stale = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                    scan_profile="baseline", dast_target_snapshot="https://old.example",
+                    created_at=now + timedelta(seconds=1))
+    session.add_all([current, stale]); session.flush()
+    session.add_all([
+        Finding(scan_run_id=current.id, tool="zap", severity="low", title="Current target alert",
+                fingerprint="current-target", raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+        Finding(scan_run_id=stale.id, tool="zap", severity="high", title="Stale target alert",
+                fingerprint="stale-target", raw_output=json.dumps({"alert": {"riskcode": "3"}})),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+
+    assert [run.id for run in data["latest_dast_runs"]] == [current.id]
+    assert [finding.title for finding in data["latest_findings"]] == ["Current target alert"]
+
+
+def test_report_keeps_dast_evidence_count_separate_from_normalized_findings_per_run():
+    """A repeated response-header alert is evidence twice, not two risks.
+
+    This guards the values rendered by reports.html: the per-run label must
+    never call both figures "findings" just because the raw ZAP report has
+    multiple URL instances for one origin-wide configuration issue.
+    """
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Per-run DAST report"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    run = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                  scan_profile="active", created_at=datetime.now(timezone.utc))
+    session.add(run); session.flush()
+    session.add_all([
+        Finding(scan_run_id=run.id, tool="zap", severity="low",
+                title="X-Content-Type-Options Header Missing", rule_id="10021",
+                file_path="http://example.test/products",
+                fingerprint="header-products",
+                raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+        Finding(scan_run_id=run.id, tool="zap", severity="low",
+                title="X-Content-Type-Options Header Missing", rule_id="10021",
+                file_path="http://example.test/orders",
+                fingerprint="header-orders",
+                raw_output=json.dumps({"alert": {"riskcode": "1"}})),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+
+    assert data["finding_count_by_run"][run.id] == 1
+    assert data["evidence_count_by_run"][run.id] == 2
+    assert data["total_findings"] == 1
+    assert data["deduplicated_dast_evidence_count"] == 1
+
+
+def test_report_semantically_groups_historic_cookie_instances_with_same_cookie_name():
+    """Older runs are summarized safely without rewriting their evidence rows."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Historic DAST report"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    run = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                  scan_profile="baseline", created_at=datetime.now(timezone.utc))
+    session.add(run); session.flush()
+    raw = {"alert": {"riskcode": "1"}, "instance": {"method": "GET", "param": "PHPSESSID"}}
+    session.add_all([
+        Finding(scan_run_id=run.id, tool="zap", severity="low", title="Cookie No HttpOnly Flag",
+                rule_id="10010", file_path="http://example.test/a", fingerprint="legacy-a",
+                raw_output=json.dumps(raw)),
+        Finding(scan_run_id=run.id, tool="zap", severity="low", title="Cookie No HttpOnly Flag",
+                rule_id="10010", file_path="http://example.test/b", fingerprint="legacy-b",
+                raw_output=json.dumps(raw)),
+    ])
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+
+    assert data["evidence_count_by_run"][run.id] == 2
+    assert data["finding_count_by_run"][run.id] == 1
+    assert data["total_findings"] == 1
+
+
+def test_empty_stopped_dast_run_does_not_hide_previous_completed_profile_result():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Stopped report"), name="project", repo_url="unused")
+    session.add(project); session.flush()
+    now = datetime.now(timezone.utc)
+    completed = ScanRun(project_id=project.id, status="completed", scan_scope="dast",
+                        scan_profile="active", created_at=now)
+    stopped = ScanRun(project_id=project.id, status="stopped", scan_scope="dast",
+                      scan_profile="active", created_at=now + timedelta(seconds=1))
+    session.add_all([completed, stopped]); session.flush()
+    session.add(Finding(scan_run_id=completed.id, tool="zap", severity="low", title="Header",
+                        file_path="http://example.test/", fingerprint="active-header",
+                        raw_output=json.dumps({"alert": {"riskcode": "1"}})))
+    session.commit()
+
+    data = build_project_report_data(session, project.id, "all")
+
+    assert [run.id for run in data["latest_dast_runs"]] == [completed.id]
+    assert data["total_findings"] == 1
 
 
 @pytest.mark.parametrize("incomplete_status", ["partial", "stopped"])
@@ -783,9 +1629,9 @@ def test_dast_scan_does_not_clone_repository(monkeypatch):
                       dast_enabled=1, dast_authorized=1, dast_target_url="https://example.org", dast_profile="baseline")
     session.add_all([team, project]); session.commit()
 
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: pytest.fail("DAST must not clone repo"))
-    monkeypatch.setattr("pipeline.run_zap_scan", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr("pipeline.run_dast_preflight", lambda *_args, **_kwargs: {"checks": {"target": {"reachable": True}}, "auth_status": "not_configured"})
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: pytest.fail("DAST must not clone repo"))
+    monkeypatch.setattr("scanning.pipeline.run_zap_scan", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("scanning.pipeline.run_dast_preflight", lambda *_args, **_kwargs: {"checks": {"target": {"reachable": True}}, "auth_status": "not_configured"})
     run = run_full_scan(session, project, scan_scope="dast")
     assert run.status == "completed"
 
@@ -800,14 +1646,14 @@ def test_code_scan_counts_initial_repository_before_scanners(monkeypatch, tmp_pa
     (tmp_path / "source.py").write_text("pass", encoding="utf-8")
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "dependency.js").write_text("", encoding="utf-8")
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr("pipeline.cleanup_repo", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
     def scan_then_create_file(*_args):
         (tmp_path / "created-during-scan.py").write_text("pass", encoding="utf-8")
         return []
-    monkeypatch.setattr("pipeline.run_bandit", scan_then_create_file)
-    monkeypatch.setattr("pipeline.run_semgrep", lambda *_args: [])
-    monkeypatch.setattr("pipeline.run_osv_scanner", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_bandit", scan_then_create_file)
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: [])
     run = run_full_scan(session, project, scan_scope="code")
     coverage = json.loads(run.code_coverage_json)
     assert run.status == "completed"
@@ -822,17 +1668,44 @@ def test_non_applicable_code_tool_does_not_make_scan_partial(monkeypatch, tmp_pa
     project = Project(team=Team(name="Team"), name="PHP project", repo_url="https://github.com/example/repo")
     session.add(project); session.commit()
     (tmp_path / "index.php").write_text("<?php echo 'hello';", encoding="utf-8")
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr("pipeline.cleanup_repo", lambda *_args: None)
-    monkeypatch.setattr("pipeline.run_bandit", lambda *_args: _not_applicable("Bandit chỉ phân tích mã Python."))
-    monkeypatch.setattr("pipeline.run_semgrep", lambda *_args: [])
-    monkeypatch.setattr("pipeline.run_osv_scanner", lambda *_args: _not_applicable("Không có manifest dependency."))
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline.run_bandit", lambda *_args: _not_applicable("Bandit chỉ phân tích mã Python."))
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: _not_applicable("Không có manifest dependency."))
     run = run_full_scan(session, project, scan_scope="code")
     assert run.status == "completed"
     by_tool = {tool.tool: tool for tool in run.tool_runs}
     assert by_tool["bandit"].status == "not_applicable"
     assert by_tool["osv-scanner"].status == "not_applicable"
     assert "Python" in by_tool["bandit"].error_message
+
+
+def test_code_scan_with_one_failed_tool_and_clean_completed_tools_is_partial(monkeypatch, tmp_path):
+    """A clean result from Semgrep/OSV is still valid fail-soft evidence."""
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Team"), name="Project", repo_url="https://github.com/example/repo")
+    session.add(project); session.commit()
+    (tmp_path / "source.py").write_text("x = 1", encoding="utf-8")
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
+
+    def broken_bandit(*_args):
+        raise ScannerError("Bandit runtime unavailable")
+
+    monkeypatch.setattr("scanning.pipeline.run_bandit", broken_bandit)
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: [])
+
+    run = run_full_scan(session, project, scan_scope="code")
+
+    assert run.status == "partial"
+    assert run.findings == []
+    assert {tool.tool: tool.status for tool in run.tool_runs} == {
+        "bandit": "failed", "semgrep": "completed", "osv-scanner": "completed",
+    }
 
 
 def test_stopped_code_scan_keeps_completed_tool_findings(monkeypatch, tmp_path):
@@ -842,16 +1715,16 @@ def test_stopped_code_scan_keeps_completed_tool_findings(monkeypatch, tmp_path):
     project = Project(team=Team(name="Team"), name="Project", repo_url="https://github.com/example/repo")
     session.add(project); session.commit()
     (tmp_path / "source.py").write_text("x = 1", encoding="utf-8")
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr("pipeline.cleanup_repo", lambda *_args: None)
-    monkeypatch.setattr("pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
         "file_path": "source.py", "line_number": 1, "rule_id": "B001", "raw": {}}])
     def stop_during_semgrep(*_args):
         session.query(ScanRun).filter_by(project_id=project.id, status="running").update({ScanRun.status: "stopping"})
         session.commit()
         raise ScanStopped()
-    monkeypatch.setattr("pipeline.run_semgrep", stop_during_semgrep)
-    monkeypatch.setattr("pipeline.run_osv_scanner", lambda *_args: pytest.fail("OSV must not start after stop"))
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", stop_during_semgrep)
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: pytest.fail("OSV must not start after stop"))
     run = run_full_scan(session, project, scan_scope="code")
     assert run.status == "stopped" and len(run.findings) == 1
     assert [(item.tool, item.status) for item in run.tool_runs] == [("bandit", "completed"), ("semgrep", "stopped")]
@@ -870,16 +1743,16 @@ def test_cancelled_code_scan_discards_findings_and_is_not_used_for_diff(monkeypa
     old = Finding(scan_run_id=old_run.id, tool="bandit", severity="high", status="new", title="Old", fingerprint="old")
     session.add(old); session.commit()
     (tmp_path / "source.py").write_text("x = 1", encoding="utf-8")
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr("pipeline.cleanup_repo", lambda *_args: None)
-    monkeypatch.setattr("pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
         "file_path": "source.py", "line_number": 1, "rule_id": "B001", "raw": {}}])
     def cancel_during_semgrep(*_args):
         session.query(ScanRun).filter_by(project_id=project.id, status="running").update({ScanRun.status: "cancelling"})
         session.commit()
         raise ScanStopped()
-    monkeypatch.setattr("pipeline.run_semgrep", cancel_during_semgrep)
-    monkeypatch.setattr("pipeline.run_osv_scanner", lambda *_args: pytest.fail("OSV must not start after cancel"))
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", cancel_during_semgrep)
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: pytest.fail("OSV must not start after cancel"))
     run = run_full_scan(session, project, scan_scope="code")
     assert run.status == "cancelled"
     assert session.query(Finding).filter_by(scan_run_id=run.id).count() == 0
@@ -891,25 +1764,25 @@ def test_cancelled_code_scan_discards_findings_and_is_not_used_for_diff(monkeypa
 
 
 def test_cancel_during_finding_save_does_not_publish_results(monkeypatch, tmp_path):
-    import pipeline
+    import scanning.pipeline as pipeline
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()
     project = Project(team=Team(name="Team"), name="Project", repo_url="https://github.com/example/repo")
     session.add(project); session.commit()
     (tmp_path / "source.py").write_text("x = 1", encoding="utf-8")
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
-    monkeypatch.setattr("pipeline.cleanup_repo", lambda *_args: None)
-    monkeypatch.setattr("pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: str(tmp_path))
+    monkeypatch.setattr("scanning.pipeline.cleanup_repo", lambda *_args: None)
+    monkeypatch.setattr("scanning.pipeline.run_bandit", lambda *_args: [{"tool": "bandit", "severity": "high", "title": "Test",
         "file_path": "source.py", "line_number": 1, "rule_id": "B001", "raw": {}}])
-    monkeypatch.setattr("pipeline.run_semgrep", lambda *_args: [])
-    monkeypatch.setattr("pipeline.run_osv_scanner", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_semgrep", lambda *_args: [])
+    monkeypatch.setattr("scanning.pipeline.run_osv_scanner", lambda *_args: [])
     original_fingerprint = pipeline._finding_fingerprint
     def cancel_while_saving(item):
         session.query(ScanRun).filter_by(project_id=project.id, status="running").update({ScanRun.status: "cancelling"})
         session.commit()
         return original_fingerprint(item)
-    monkeypatch.setattr("pipeline._finding_fingerprint", cancel_while_saving)
+    monkeypatch.setattr("scanning.pipeline._finding_fingerprint", cancel_while_saving)
     run = run_full_scan(session, project, scan_scope="code")
     assert run.status == "cancelled"
     assert session.query(Finding).filter_by(scan_run_id=run.id).count() == 0
@@ -925,7 +1798,7 @@ def test_worker_never_starts_a_stopped_queued_job(monkeypatch, inactive_status):
     session.add(project); session.commit()
     run = ScanRun(project_id=project.id, scan_scope="code", status=inactive_status, trigger="manual")
     session.add(run); session.commit()
-    monkeypatch.setattr("pipeline.clone_repo", lambda *_args, **_kwargs: pytest.fail("stopped job must not clone"))
+    monkeypatch.setattr("scanning.pipeline.clone_repo", lambda *_args, **_kwargs: pytest.fail("stopped job must not clone"))
     assert run_full_scan(session, project, scan_scope="code", scan_run=run).status == inactive_status
 
 
@@ -1048,9 +1921,9 @@ def test_dast_preflight_failure_is_saved_and_scan_is_not_started(monkeypatch):
     project = Project(team=team, name="Project", repo_url="https://example.org/repo",
                       dast_enabled=1, dast_authorized=1, dast_target_url="http://localhost:9999", dast_profile="baseline")
     session.add_all([team, project]); session.commit()
-    monkeypatch.setattr("pipeline.run_dast_preflight", lambda *_args, **_kwargs: {
+    monkeypatch.setattr("scanning.pipeline.run_dast_preflight", lambda *_args, **_kwargs: {
         "checks": {"target": {"reachable": False}}, "auth_status": "not_configured"})
-    monkeypatch.setattr("pipeline.run_zap_scan", lambda *_args, **_kwargs: pytest.fail("unreachable target"))
+    monkeypatch.setattr("scanning.pipeline.run_zap_scan", lambda *_args, **_kwargs: pytest.fail("unreachable target"))
     run = run_full_scan(session, project, scan_scope="dast")
     assert run.status == "failed"
     assert json.loads(run.dast_preflight_json)["checks"]["target"]["reachable"] is False
@@ -1077,7 +1950,39 @@ def test_webhook_url_and_repo_normalization_are_safe():
     assert canonical_github_repo_url("https://github.com/owner/demo.git") == "github.com/owner/demo"
 
 
-def test_github_webhook_queues_only_signed_default_branch_push(monkeypatch):
+def test_webhook_signature_rejects_tampered_payloads():
+    payload = b'{"after":"test"}'
+    signature = "sha256=" + hmac.new(b"webhook-secret", payload, hashlib.sha256).hexdigest()
+    assert verify_github_signature(payload, signature, "webhook-secret")
+    assert not verify_github_signature(payload + b"!", signature, "webhook-secret")
+    assert not verify_github_signature(payload, "", "webhook-secret")
+
+
+def test_webhook_clone_checks_out_the_requested_commit(monkeypatch):
+    requested = "a" * 40
+    calls = []
+    replies = iter([
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "b" * 40 + "\n", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, requested + "\n", ""),
+    ])
+
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        return next(replies)
+
+    monkeypatch.setattr("scanning.pipeline.subprocess.run", fake_run)
+    repo_path = clone_repo("https://github.com/example/demo.git", commit_hash=requested)
+    try:
+        assert ["git", "-C", repo_path, "fetch", "--depth", "1", "origin", requested] in calls
+        assert ["git", "-C", repo_path, "checkout", "--detach", "FETCH_HEAD"] in calls
+    finally:
+        cleanup_repo(repo_path)
+
+
+def test_github_webhook_records_only_signed_default_branch_push_for_review(monkeypatch):
     session = SessionLocal()
     team = Team(name="Webhook team")
     project = Project(team=team, name="Webhook project",
@@ -1087,18 +1992,26 @@ def test_github_webhook_queues_only_signed_default_branch_push(monkeypatch):
     session.commit()
     project_id = project.id
     SessionLocal.remove()
-    queued = []
-    monkeypatch.setattr("app.dispatch_scan_job", lambda pid, run_id: queued.append((pid, run_id)))
+    dispatched = []
+    monkeypatch.setattr("app.dispatch_scan_job", lambda pid, run_id: dispatched.append((pid, run_id)))
 
-    payload = {"after": "a" * 40, "ref": "refs/heads/main", "repository": {
-        "clone_url": "https://github.com/example/demo.git", "default_branch": "main"}}
+    payload = {"before": "b" * 40, "after": "a" * 40, "ref": "refs/heads/main", "repository": {
+        "clone_url": "https://github.com/example/demo.git", "default_branch": "main"},
+        "commits": [{"added": ["src/new.py"], "modified": ["src/app.py"], "removed": ["src/old.py"]}]}
     raw = json.dumps(payload).encode()
     signature = "sha256=" + hmac.new(b"webhook-test-secret", raw, hashlib.sha256).hexdigest()
     client = app.test_client()
     response = client.post(f"/webhook/{project_id}", data=raw, content_type="application/json", headers={
         "X-Hub-Signature-256": signature, "X-GitHub-Event": "push", "X-GitHub-Delivery": "delivery-1"})
     assert response.status_code == 202
-    assert queued and queued[0][0] == project_id
+    assert not dispatched
+    pending = SessionLocal().query(PendingCodeChange).filter_by(project_id=project_id).one()
+    assert pending.status == "pending"
+    assert pending.after_commit == "a" * 40
+    assert json.loads(pending.added_files_json) == ["src/new.py"]
+    assert json.loads(pending.modified_files_json) == ["src/app.py"]
+    assert json.loads(pending.removed_files_json) == ["src/old.py"]
+    assert SessionLocal().query(ScanRun).filter_by(project_id=project_id).count() == 0
 
     payload["ref"] = "refs/heads/feature"
     raw = json.dumps(payload).encode()
@@ -1106,7 +2019,130 @@ def test_github_webhook_queues_only_signed_default_branch_push(monkeypatch):
     ignored = client.post(f"/webhook/{project_id}", data=raw, content_type="application/json", headers={
         "X-Hub-Signature-256": signature, "X-GitHub-Event": "push"})
     assert ignored.status_code == 202
-    assert len(queued) == 1
+    assert not dispatched
+
+
+def test_confirmed_push_change_queues_exact_commit_with_changed_file_scope(monkeypatch):
+    # Ensure the isolated test database contains the demo owner used by the route.
+    app.test_client().get("/")
+    session = SessionLocal()
+    owner = session.query(User).filter_by(email="ddung@student.edu.vn").one()
+    membership = session.query(TeamMember).filter_by(user_id=owner.id, role="owner").first()
+    assert membership
+    team = session.get(Team, membership.team_id)
+    project = Project(team=team, name="Confirmed webhook project",
+                      repo_url="https://github.com/example/queued.git")
+    session.add_all([team, project]); session.commit()
+    project_id = project.id
+    pending = PendingCodeChange(
+        project_id=project_id, before_commit="b" * 40, after_commit="c" * 40,
+        branch="main", selected_paths="server/app.py\nclient/src/App.tsx",
+    )
+    session.add(pending); session.commit()
+    pending_id = pending.id
+    SessionLocal.remove()
+    dispatched = []
+    monkeypatch.setattr("app.dispatch_scan_job", lambda pid, run_id: dispatched.append((pid, run_id)))
+    client = app.test_client()
+    token = session_csrf(client)
+    client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
+    token = session_csrf(client)
+    response = client.post(
+        f"/project/{project_id}/pending-changes/{pending_id}/scan",
+        data={"_csrf_token": token, "scan_mode": "changed", "selected_paths": "server/app.py\nclient/src/App.tsx"},
+    )
+    assert response.status_code == 302
+    assert dispatched and dispatched[0][0] == project_id
+    queued_run = (SessionLocal().query(ScanRun).filter_by(project_id=project_id, commit_hash="c" * 40).one())
+    assert queued_run.status == "queued"
+    assert queued_run.scan_mode == "changed"
+    assert queued_run.code_scan_include_paths == "server/app.py\nclient/src/App.tsx"
+    reviewed = SessionLocal().get(PendingCodeChange, pending_id)
+    assert reviewed.status == "scanning"
+    assert reviewed.scan_run_id == queued_run.id
+
+
+def test_push_change_scope_keeps_dotfiles_and_rejects_non_repository_paths():
+    """A reviewed webhook scope must remain an exact, safe repository scope."""
+    selected = parse_selected_paths(
+        "./.env.example\n.github/workflows/ci.yml\nsrc/app.py\n../outside.py\nC:\\temp\\bad.py\n/absolute.py"
+    )
+    assert selected == [".env.example", ".github/workflows/ci.yml", "src/app.py"]
+
+    summary = summarize_push_payload({
+        "size": 2,
+        "commits": [
+            {"added": [".env.example", "src/new.py"], "modified": ["src/app.py"]},
+            {"modified": ["src/new.py"], "removed": ["src/old.py"]},
+        ],
+    })
+    assert summary["added"] == [".env.example", "src/new.py"]
+    assert summary["modified"] == ["src/app.py"]
+    assert summary["removed"] == ["src/old.py"]
+    assert summary["default_selection"] == [".env.example", "src/new.py", "src/app.py"]
+
+
+def test_changed_file_scan_does_not_change_project_wide_new_fixed_comparison():
+    """Absence from a narrow scan can never make a full-scope finding fixed."""
+    db_session = SessionLocal()
+    team = Team(name="Incremental comparison team")
+    project = Project(team=team, name="Incremental comparison project",
+                      repo_url="https://github.com/example/incremental.git")
+    db_session.add_all([team, project])
+    db_session.commit()
+    project_id = project.id
+    baseline = ScanRun(
+        project_id=project_id, status="completed", scan_scope="code", scan_profile="code",
+        scan_mode="full", repository_generation=project.repository_generation,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=3),
+    )
+    narrow = ScanRun(
+        project_id=project_id, status="completed", scan_scope="code", scan_profile="code",
+        scan_mode="changed", repository_generation=project.repository_generation,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+    current = ScanRun(
+        project_id=project_id, status="completed", scan_scope="code", scan_profile="code",
+        scan_mode="full", repository_generation=project.repository_generation,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+    db_session.add_all([baseline, narrow, current])
+    db_session.flush()
+    db_session.add_all([
+        Finding(scan_run_id=baseline.id, tool="semgrep", severity="high", title="Known issue",
+                file_path="src/app.py", rule_id="test.rule", fingerprint="incremental-known"),
+        Finding(scan_run_id=current.id, tool="semgrep", severity="high", title="Known issue",
+                file_path="src/app.py", rule_id="test.rule", fingerprint="incremental-known"),
+    ])
+    db_session.commit()
+
+    comparison = diff_latest_two_runs(db_session, project_id, "code", "code")
+    assert comparison["comparison_status"] == "comparable"
+    assert [finding.fingerprint for finding in comparison["unchanged"]] == ["incremental-known"]
+    assert not comparison["new"]
+    assert not comparison["fixed"]
+    SessionLocal.remove()
+
+
+def test_next_queued_code_scan_starts_only_when_project_is_idle(monkeypatch):
+    session = SessionLocal()
+    team = Team(name="Queued dispatcher team")
+    project = Project(team=team, name="Queued dispatcher project", repo_url="https://github.com/example/dispatcher.git")
+    session.add_all([team, project]); session.commit()
+    waiting = ScanRun(project_id=project.id, scan_scope="code", scan_profile="code", status="queued")
+    session.add(waiting); session.commit()
+    project_id, waiting_id = project.id, waiting.id
+    SessionLocal.remove()
+    dispatched = []
+    monkeypatch.setattr("app.dispatch_scan_job", lambda pid, run_id: dispatched.append((pid, run_id)))
+    _dispatch_next_queued_code_scan(project_id)
+    assert dispatched == [(project_id, waiting_id)]
+    session = SessionLocal()
+    session.add(ScanRun(project_id=project_id, scan_scope="code", scan_profile="code", status="running"))
+    next_waiting = ScanRun(project_id=project_id, scan_scope="code", scan_profile="code", status="queued")
+    session.add(next_waiting); session.commit(); SessionLocal.remove()
+    _dispatch_next_queued_code_scan(project_id)
+    assert dispatched == [(project_id, waiting_id)]
 
 
 def test_dast_test_account_uses_same_encrypted_secret_store():

@@ -3,13 +3,14 @@ import json
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from dast_endpoint_inventory import (
-    coverage_state, endpoint_inventory_summary, entries_from_discovery,
+from dast.dast_endpoint_inventory import (
+    clear_dast_endpoint_observations, coverage_state, endpoint_inventory_summary, entries_from_discovery,
     entries_from_openapi_routes, entries_from_routes, openapi_route_metadata,
+    prune_repeated_scope_base_observations, refresh_endpoint_seed_safety,
     replace_code_route_entries, upsert_endpoint_entries,
 )
 from models import Base, DastEndpointInventory, Project, ScanRun, Team
-from pipeline import _dast_seed_guidance
+from scanning.pipeline import _dast_seed_guidance
 
 
 def _project_session():
@@ -48,6 +49,55 @@ def test_inventory_bootstraps_safe_historic_dast_paths_and_reuses_them():
     assert saved.source_dast == 1 and saved.seed_eligible == 1
 
 
+def test_discovery_drops_a_path_created_by_duplicate_target_base_joining():
+    target = "http://host.docker.internal/Project-Taaza/"
+    entries = entries_from_discovery({"urls": [
+        "http://host.docker.internal/Project-Taaza/index.php",
+        "http://host.docker.internal/Project-Taaza/Project-Taaza/index.php",
+    ]}, target)
+    assert [(entry["method"], entry["path"]) for entry in entries] == [
+        ("GET", "/Project-Taaza/index.php"),
+    ]
+
+
+def test_prune_removes_old_duplicate_base_inventory_observations_only():
+    session, project = _project_session()
+    target = "http://host.docker.internal/Project-Taaza/"
+    session.add_all([
+        DastEndpointInventory(
+            project_id=project.id, origin_scope="target", target_key=target.rstrip("/"),
+            method="GET", path="/Project-Taaza/index.php", source_dast=1,
+            observed_by_zap=1, seed_eligible=1,
+        ),
+        DastEndpointInventory(
+            project_id=project.id, origin_scope="target", target_key=target.rstrip("/"),
+            method="GET", path="/Project-Taaza/Project-Taaza/index.php", source_dast=1,
+            observed_by_zap=1, seed_eligible=1,
+        ),
+    ])
+    session.commit()
+
+    assert prune_repeated_scope_base_observations(session, project.id, target) == 1
+    session.commit()
+    assert [item.path for item in session.query(DastEndpointInventory).all()] == ["/Project-Taaza/index.php"]
+
+
+def test_refresh_downgrades_historic_dangerous_filename_seed_without_deleting_evidence():
+    session, project = _project_session()
+    record = DastEndpointInventory(
+        project_id=project.id, origin_scope="target", target_key="http://example.test",
+        method="GET", path="/logout.php", source_dast=1, observed_by_zap=1,
+        seed_eligible=1,
+    )
+    session.add(record); session.commit()
+
+    assert refresh_endpoint_seed_safety(session, project.id) == 1
+    session.commit()
+    saved = session.get(DastEndpointInventory, record.id)
+    assert saved is not None and saved.source_dast == 1 and saved.observed_by_zap == 1
+    assert saved.seed_eligible == 0
+
+
 def test_observed_endpoints_are_not_reused_after_target_changes():
     session, project = _project_session()
     historic = ScanRun(
@@ -77,8 +127,7 @@ def test_inventory_isolated_when_one_project_changes_repository_generation():
                                    repository_generation=1)
     assert original["urls"] == ["http://host.docker.internal:3000/old-repo"]
 
-    # This is the equivalent of editing repo_url in Project settings. Historic
-    # rows remain for audit but cannot seed the new repository generation.
+    # Historic routes cannot seed a changed repository.
     project.repository_generation = 2
     session.query(DastEndpointInventory).filter_by(project_id=project.id).delete()
     session.commit()
@@ -104,6 +153,54 @@ def test_latest_code_routes_replace_old_candidates_and_keep_dynamic_routes_non_e
     assert entries_from_routes(old_routes)[1]["seed_eligible"] == 0
 
 
+def test_bootstrap_adds_historic_code_routes_even_when_dast_inventory_already_exists():
+    """An upgraded project can have ZAP inventory from before route extraction."""
+    session, project = _project_session()
+    session.add(DastEndpointInventory(
+        project_id=project.id, origin_scope="target", target_key="http://host.docker.internal:3000",
+        method="GET", path="/already-observed", source_dast=1, observed_by_zap=1,
+        seed_eligible=1,
+    ))
+    session.add(ScanRun(
+        project_id=project.id, status="completed", scan_scope="code",
+        code_coverage_json=json.dumps({"routes": {"items": [
+            {"method": "GET", "path": "/from-code", "file": "routes.py"},
+        ]}}),
+    ))
+    session.commit()
+
+    guidance = _dast_seed_guidance(session, project.id, "http://host.docker.internal:3000")
+
+    assert "http://host.docker.internal:3000/from-code" in guidance["urls"]
+    records = {(record.origin_scope, record.path): record
+               for record in session.query(DastEndpointInventory).all()}
+    assert records[("auto", "/from-code")].source_code == 1
+    assert records[("target", "/already-observed")].observed_by_zap == 1
+
+
+def test_clearing_history_inventory_removes_dast_observations_but_keeps_code_routes():
+    session, project = _project_session()
+    session.add_all([
+        DastEndpointInventory(
+            project_id=project.id, origin_scope="target", target_key="http://example.test",
+            method="GET", path="/from-zap", source_dast=1, source_site_tree=1,
+            observed_by_zap=1, seed_eligible=1,
+        ),
+        DastEndpointInventory(
+            project_id=project.id, origin_scope="auto", target_key="", method="GET",
+            path="/from-code", source_code=1, seed_eligible=1,
+        ),
+    ])
+    session.commit()
+
+    assert clear_dast_endpoint_observations(session, project.id) == 1
+    session.commit()
+    records = session.query(DastEndpointInventory).filter_by(project_id=project.id).all()
+    assert [(record.path, record.source_code, record.source_dast, record.observed_by_zap) for record in records] == [
+        ("/from-code", 1, 0, 0),
+    ]
+
+
 def test_coverage_distinguishes_openapi_candidates_from_zap_observations():
     session, project = _project_session()
     target = "http://host.docker.internal:8000"
@@ -125,8 +222,7 @@ def test_coverage_distinguishes_openapi_candidates_from_zap_observations():
     assert summary["not_observed"] == 1
     assert summary["needs_manual_input"] == 2
 
-    # An operation can keep the OpenAPI provenance and subsequently become a
-    # ZAP observation. The two facts must not overwrite one another.
+    # Preserve both OpenAPI and ZAP provenance.
     discovery = {
         "requests": {"items": [{"method": "GET", "url": f"{target}/products"}]},
         "openapi_routes": routes,

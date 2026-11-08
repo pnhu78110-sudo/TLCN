@@ -30,10 +30,10 @@
           matchesState = state === 'all' ? ['recorded', 'error'].includes(rowState) : rowState === state;
         } else if (inventoryMode === 'unrecorded') {
           const tool = inventoryToolFilter ? inventoryToolFilter.value : 'all';
-          const tools = tool === 'all' ? ['bandit', 'semgrep', 'osv-scanner'] : [tool];
+          const tools = tool === 'all' ? ['bandit', 'semgrep'] : [tool];
           matchesState = tools.some((name) => {
             const rowState = row.getAttribute(`data-inventory-${name}`);
-            return state === 'all' ? ['not_scanned', 'unknown'].includes(rowState) : rowState === state;
+            return rowState === 'unknown';
           });
         } else {
           matchesState = state === 'all' || row.dataset.tableState === state;

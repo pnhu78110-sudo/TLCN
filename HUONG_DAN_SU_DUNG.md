@@ -64,6 +64,17 @@ Repository nhiều file vẫn có thể quét, nhưng mất thời gian hơn và
 
 Owner vào **Cấu hình dự án → Code Scan Scope** để giới hạn Bandit/Semgrep vào thư mục source cần thiết, ví dụ `server`, `api` hoặc `client/src`. Mặc định hệ thống loại trừ `node_modules`, `dist`, `build`, `.git`, `coverage`, `.venv`, `venv`. Các đường dẫn phải nằm trong repository; không chấp nhận `../` hoặc đường dẫn ổ đĩa. OSV-Scanner vẫn đọc manifest/lockfile toàn repo để không bỏ sót dependency có CVE.
 
+### Khi repository có push mới (GitHub webhook)
+
+Webhook chỉ **ghi nhận** commit mới ở nhánh mặc định; không tự quét Code Scan và không tự chạy DAST. Sau khi GitHub gửi push có chữ ký hợp lệ, dashboard hiển thị commit cùng các file thêm/sửa/xóa. Owner hoặc Member có thể sửa/bổ sung phạm vi, rồi chọn một trong hai:
+
+- **Quét phần thay đổi:** Bandit/Semgrep chỉ quét các file/thư mục đã xác nhận tại đúng commit đó. OSV-Scanner vẫn kiểm tra dependency manifest của toàn commit. Kết quả này chỉ dùng để triage thay đổi, không được dùng để kết luận file ngoài phạm vi đã hết lỗi.
+- **Quét toàn bộ commit:** Code Scan toàn repository tại đúng commit nhận từ GitHub. Đây là lượt dùng cho số liệu toàn project, đối chiếu finding, route từ source và dẫn đường DAST.
+
+DAST vẫn phải được Owner bấm riêng sau khi phiên bản tương ứng đã chạy trên môi trường test/staging và bước kiểm tra sẵn sàng thành công.
+
+Sau khi một lượt Code Scan hoàn tất, mở **Chi tiết lượt quét** hoặc chọn **Báo cáo lượt này** trong lịch sử để xuất PDF/Markdown cho đúng lượt đó. Với **Quét phần thay đổi**, báo cáo chỉ chứa finding của phạm vi đã xác nhận trong commit mới; không trộn finding Code Scan toàn project hoặc DAST của lượt khác.
+
 ## 3. DAST (quét ứng dụng web/API đang chạy)
 
 DAST cần **URL ứng dụng đang chạy**, không dùng link GitHub.
@@ -94,13 +105,17 @@ Luồng tự động không dùng đăng nhập trình duyệt có thể chạy 
 
 Để kết quả demo có thể đối chiếu, SentriAI mặc định chạy `ghcr.io/zaproxy/zaproxy:2.16.1` thay vì tag `stable`. Giữ nguyên image, cấu hình và database test đã reset giữa các lượt so sánh. Hệ thống không tự reset database của ứng dụng target; hãy dùng lệnh seed/migrate do chính repository target cung cấp.
 
+### Kiểm tra sẵn sàng trước khi tạo lượt quét
+
+Sau khi lưu cấu hình, Owner dùng **Kiểm tra sẵn sàng DAST**. Thao tác này không tạo `ScanRun`: nó kiểm tra Docker Linux Engine, image ZAP đã ghim và việc container ZAP có kết nối được target/origin đã khai báo không. Kết quả `404` nghĩa là server sống nhưng đường dẫn `/` không tồn tại; `401/403` nghĩa là endpoint sống nhưng cần đăng nhập; còn “không kết nối được” thường là ứng dụng/cổng/mạng Docker chưa đúng. Chỉ bắt đầu quét khi kiểm tra hợp lệ.
+
 ### Localhost và Docker
 
 Khi ZAP chạy trong Docker trên Windows, hãy nhập `http://localhost:PORT`. SentriAI tự đổi nội bộ sang `host.docker.internal` để container ZAP truy cập được ứng dụng.
 
 ### DAST có đăng nhập bằng test account
 
-SentriAI hỗ trợ **Form POST**, **API JSON/JWT**, và đăng nhập trình duyệt ở mức thử nghiệm. Trong DAST configuration, bật “Dùng test account”, nhập Login URL/API, test account và URL GET kiểm tra. Không cần thêm credentials DAST vào `.env`: Owner nhập test account trực tiếp trong **Dashboard → DAST có đăng nhập**; SentriAI mã hóa credentials trước khi lưu database và không hiển thị lại mật khẩu.
+Trong DAST configuration, bật **Dùng test account** rồi chỉ nhập **Login URL**, **URL GET kiểm tra đăng nhập**, email/username và mật khẩu test. SentriAI tự đọc form HTML cùng phạm vi để nhận field tài khoản/mật khẩu/CSRF/submit flag; nếu không phải form, hệ thống dùng dấu hiệu URL, Code Scan và OpenAPI/Swagger JSON cùng phạm vi để chọn API JSON/JWT, OAuth token hoặc đăng nhập trình duyệt. Không cần thêm credential vào `.env`: Owner nhập test account trực tiếp trong Dashboard; SentriAI mã hóa khi lưu và không hiển thị lại mật khẩu.
 
 Khi quét, hệ thống sinh ZAP Context tạm thời, dùng test account và xóa file context sau khi kết thúc. Không dùng account thật/production.
 
@@ -108,7 +123,7 @@ Khi quét, hệ thống sinh ZAP Context tạm thời, dùng test account và x�
 
 Nếu được phép quét cả hai, nhập target frontend và chọn **thêm một origin backend được phép quét**. Ví dụ: target `http://host.docker.internal:5173`, origin bổ sung `http://host.docker.internal:5001`; tick xác nhận riêng cho origin bổ sung. Origin chỉ gồm giao thức, hostname và cổng, không kèm đường dẫn. Khi chọn Active, origin bổ sung cũng có thể nhận payload kiểm thử. Không tự thêm domain mà ứng dụng gọi đến.
 
-Để thử đăng nhập SPA, chọn đăng nhập trình duyệt, nhập URL trang login frontend và URL GET được bảo vệ thuộc target hoặc origin bổ sung. URL kiểm tra cần trả 401/403 khi chưa đăng nhập và 200 sau đăng nhập. Header `Authorization` được giới hạn vào origin của URL kiểm tra; ứng dụng cần cùng header trên cả hai origin có thể không tương thích. Kiểm tra này không chứng minh phiên luôn hợp lệ trong toàn bộ quá trình, cũng không chứng minh mọi endpoint đều được khám phá. Hiện origin bổ sung chưa hỗ trợ Form POST/API JSON-JWT; OAuth/SSO, CAPTCHA và MFA không được bảo đảm tự động.
+Với SPA, chỉ nhập URL trang login frontend và URL GET được bảo vệ thuộc target hoặc origin bổ sung. URL kiểm tra cần trả 401/403 khi chưa đăng nhập và 200 sau đăng nhập. Header `Authorization` được giới hạn vào origin của URL kiểm tra; ứng dụng cần cùng header trên cả hai origin có thể không tương thích. Kiểm tra này không chứng minh phiên luôn hợp lệ trong toàn bộ quá trình, cũng không chứng minh mọi endpoint đều được khám phá. OAuth/SSO, CAPTCHA và MFA không được bảo đảm tự động.
 
 Với đăng nhập trình duyệt và hai origin, Active phát lại request đã khám phá nhưng không ép ZAP áp cùng phiên đăng nhập lên mọi origin; do đó không khẳng định toàn bộ request Active có xác thực. Nếu ứng dụng dùng cookie hoặc cơ chế phiên đặc biệt, cần kiểm tra riêng và không suy luận từ số lượng finding.
 
@@ -121,8 +136,8 @@ Luồng tự động dùng đăng nhập trình duyệt sử dụng AJAX Spider 
 ### Giới hạn hiện tại của DAST
 
 - Chỉ quét app web/API qua HTTP/HTTPS.
-- Chọn **Form POST** cho website truyền thống có form `email/password`.
-- Chọn **API JSON / JWT** khi muốn ZAP dùng token với API đã cấu hình: điền Login API URL, JSON key user/password, Token JSON path và header. Lấy được token không chứng minh Client Spider đã đăng nhập vào SPA. Ví dụ Juice Shop: Login API URL `http://localhost:3000/rest/user/login`, user key `email`, password key `password`, Token JSON path `authentication.token`, Header `Authorization`, Prefix `Bearer `.
+- Cơ chế đăng nhập được tự nhận diện từ form HTML, URL, metadata Code Scan và OpenAPI/Swagger JSON cùng phạm vi. Khi không đủ bằng chứng, hệ thống dùng flow trình duyệt hoặc dừng ở kiểm tra sẵn sàng thay vì yêu cầu người dùng đoán field kỹ thuật.
+- OpenAPI/Swagger chỉ là nguồn gợi ý field/token API, không chứng minh endpoint đăng nhập hoạt động. Nếu API dùng schema/reflection riêng không thể đọc, kiểm tra sẵn sàng sẽ báo không xác minh được đăng nhập thay vì tự bịa token path.
 - Không hỗ trợ OAuth, SSO, CAPTCHA, MFA/OTP hoặc form đăng nhập nhiều bước. Dùng test account/staging, không dùng tài khoản cá nhân hay production.
 - Không chạy Active Scan lên website/người dùng/dữ liệu production nếu chưa được ủy quyền bằng văn bản.
 
@@ -148,7 +163,7 @@ Khi Owner giao hoặc giao lại finding cho Owner/Member khác, người nhận
 Owner/Member có thể:
 
 - Mở một finding và xem **Hướng dẫn có căn cứ từ scanner**. Phần này là quy tắc xác định theo tool/rule/CVE hoặc alert ZAP, có liên kết tài liệu tham chiếu; nó không phải nội dung AI tự tạo.
-- Bấm **Phân tích bằng Gemini** để nhận phần diễn giải theo evidence, mức độ tin cậy, tác động, cách triage an toàn, hướng sửa, checklist test lại và trường hợp false positive. Gemini bị giới hạn vào gói evidence do SentriAI tạo: metadata scanner, code snippet/raw alert và tài liệu chính thức của rule/tool.
+- Bấm **Khắc phục nhanh** để nhận danh sách việc ưu tiên, hoặc **Khắc phục chi tiết** để nhận diễn giải evidence, tác động, cách triage an toàn, hướng sửa/checklist test lại và false positive. Gemini bị giới hạn vào gói evidence do SentriAI tạo: metadata scanner, code snippet/raw alert và tài liệu chính thức của rule/tool.
 - Hỏi tiếp ngay tại finding; câu trả lời sẽ được đưa vào lịch sử chat riêng của người dùng trong đúng project đó.
 - Dưới câu trả lời có mục **Căn cứ đã cấp cho Gemini**: xem được đúng evidence và tài liệu AI đã được phép dùng. Câu trả lời phải trích dẫn `[E1]`, `[E2]`, `[E3]`; SentriAI kiểm tra citation có trỏ đến nguồn tồn tại hay không.
 - Khi phân tích lại, hệ thống lưu lịch sử câu trả lời; trang finding hiển thị 8 phiên bản mới nhất để không mất câu trả lời cũ.
@@ -160,11 +175,11 @@ GEMINI_API_KEY=your-api-key
 GEMINI_MODEL=gemini-2.5-flash
 ```
 
-SentriAI tự rút gọn context và che các mẫu token, Bearer/JWT, URI MongoDB và private key phổ biến trước khi gửi. Citation hợp lệ chứng minh AI đang tham chiếu evidence được cấp, không phải chứng minh tuyệt đối mọi suy luận của mô hình. Không dán token GitHub, mật khẩu, private key hay dữ liệu khách hàng vào chat. AI đưa gợi ý; developer phải review và test lại trước khi sửa code.
+SentriAI tự rút gọn context và che token, Bearer/JWT, password/secret có hoặc không có dấu nháy, JSON secret, GitHub/Google/AWS/Slack key, URI có credential và private key phổ biến trước khi gửi. Có một lớp redaction cuối cùng ngay trước lời gọi Gemini. Kết quả khắc phục có evidence trùng khớp, cùng model và prompt version được tái dùng sau khi kiểm tra citation lại để giảm quota; lỗi quota không tự retry. Citation hợp lệ chỉ chứng minh AI đang tham chiếu evidence được cấp, không chứng minh tuyệt đối mọi suy luận của mô hình. Không dán token GitHub, mật khẩu, private key hay dữ liệu khách hàng vào chat. AI đưa gợi ý; developer phải review và test lại trước khi sửa code.
 
 ## 6. Báo cáo
 
-Mở **Báo cáo & biểu đồ** để xem báo cáo tổng hợp: Code Scan mới nhất cùng với DAST mới nhất của từng profile (Baseline và Active nếu có). Biểu đồ xu hướng thể hiện security posture tổng hợp sau mỗi scan event; nhãn `ZAP-B` là Baseline, `ZAP-A` là Active.
+Mở **Báo cáo** để xem Code Scan mới nhất cùng với DAST mới nhất của từng profile (Baseline và Active nếu có). Ba biểu đồ thanh ngắn hỗ trợ đọc nhanh theo mức độ, trạng thái và công cụ. Bảng **Lịch sử lượt quét** hiển thị từng lượt thật, tách rõ `Code Scan`, `DAST · BASELINE`, `DAST · ACTIVE`, số rủi ro nhóm và evidence thô; không suy diễn các luồng độc lập thành một biểu đồ xu hướng duy nhất. Nếu cần báo cáo riêng cho code vừa push, dùng **Báo cáo lượt này** tại chính lượt quét phần thay đổi; file xuất sẽ giữ đúng phạm vi đó.
 
 - **Tải PDF:** dùng để trình bày/nộp báo cáo.
 - **Tải .md:** dùng để chỉnh sửa thêm trong VS Code.

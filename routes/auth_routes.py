@@ -1,0 +1,242 @@
+"""Account and session routes."""
+
+import secrets
+from datetime import datetime, timedelta
+
+from flask import abort, flash, redirect, render_template, request, session as flask_session, url_for
+from flask_login import current_user, login_required, login_user, logout_user
+from werkzeug.security import check_password_hash
+
+from core.auth import hash_password, verify_password
+from services.email_service import EmailDeliveryError, send_password_reset_otp, send_verification_otp
+from models import EmailVerificationOTP, Project, Team, TeamMember, User
+
+
+MAX_EMAIL_LENGTH = 254
+MAX_PASSWORD_LENGTH = 256
+
+
+def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_data):
+    """Register account endpoints without changing their public names."""
+
+    def issue_verification_otp(db_session, user: User) -> None:
+        """Replace active verification codes and send one new code."""
+        now = datetime.utcnow()
+        db_session.query(EmailVerificationOTP).filter_by(user_id=user.id, used_at=None).update(
+            {EmailVerificationOTP.used_at: now}
+        )
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        db_session.add(EmailVerificationOTP(
+            user_id=user.id,
+            code_hash=hash_password(code),
+            expires_at=now + timedelta(minutes=10),
+        ))
+        db_session.commit()
+        send_verification_otp(user.email, code)
+
+    def issue_password_reset_otp(db_session, user: User) -> None:
+        now = datetime.utcnow()
+        db_session.query(EmailVerificationOTP).filter_by(
+            user_id=user.id, purpose="password_reset", used_at=None
+        ).update({EmailVerificationOTP.used_at: now})
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        db_session.add(EmailVerificationOTP(
+            user_id=user.id,
+            code_hash=hash_password(code),
+            purpose="password_reset",
+            expires_at=now + timedelta(minutes=10),
+        ))
+        db_session.commit()
+        send_password_reset_otp(user.email, code)
+
+    @app.route("/")
+    def index():
+        db_session = session_factory()
+        seed_demo_data(db_session)
+        if not current_user.is_authenticated:
+            return redirect(url_for("login"))
+        project = (db_session.query(Project).join(TeamMember, TeamMember.team_id == Project.team_id)
+                   .filter(TeamMember.user_id == current_user.id)
+                   .order_by(Project.created_at.desc()).first())
+        if not project:
+            return redirect(url_for("create_project"))
+        return redirect(url_for("overview", project_id=project.id))
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        db_session = session_factory()
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            if len(email) > MAX_EMAIL_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
+                flash("Sai email hoặc mật khẩu.", "error")
+                return render_template("login.html"), 400
+            if not rate_limit_or_abort("login", email, 8, 15 * 60):
+                return render_template("login.html"), 429
+            user = db_session.query(User).filter_by(email=email).first()
+            if user and verify_password(user, password) and user.is_email_verified:
+                flask_session.clear()
+                login_user(user)
+                flask_session["_csrf_token"] = secrets.token_urlsafe(32)
+                return redirect(url_for("index"))
+            if user and verify_password(user, password):
+                flash("Bạn cần xác nhận OTP trước khi đăng nhập.", "error")
+                return redirect(url_for("verify_email", email=user.email))
+            flash("Sai email hoặc mật khẩu.", "error")
+        return render_template("login.html")
+
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if current_user.is_authenticated:
+            return redirect(url_for("index"))
+        if request.method == "POST":
+            name = request.form.get("name", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            confirm_password = request.form.get("confirm_password", "")
+            if not rate_limit_or_abort("register", email, 5, 60 * 60):
+                return render_template("register.html"), 429
+            if len(name) < 2 or len(name) > 100 or len(email) > MAX_EMAIL_LENGTH or "@" not in email:
+                flash("Hãy nhập họ tên và email hợp lệ.", "error")
+            elif len(password) < 10 or len(password) > MAX_PASSWORD_LENGTH:
+                flash("Mật khẩu cần từ 10 đến 256 ký tự.", "error")
+            elif password != confirm_password:
+                flash("Xác nhận mật khẩu chưa khớp.", "error")
+            else:
+                db_session = session_factory()
+                user = db_session.query(User).filter_by(email=email).first()
+                if user and user.is_email_verified:
+                    flash("Email này đã được đăng ký. Hãy đăng nhập.", "error")
+                else:
+                    if not user:
+                        user = User(name=name, email=email, password_hash=hash_password(password))
+                        db_session.add(user)
+                        db_session.commit()
+                    try:
+                        issue_verification_otp(db_session, user)
+                        flash("Đã gửi mã OTP gồm 6 số. Mã có hiệu lực 10 phút.", "success")
+                        return redirect(url_for("verify_email", email=email))
+                    except EmailDeliveryError as error:
+                        flash(f"Không gửi được OTP: {error}", "error")
+        return render_template("register.html")
+
+    @app.route("/verify-email", methods=["GET", "POST"])
+    def verify_email():
+        email = request.values.get("email", "").strip().lower()
+        if request.method == "POST":
+            code = request.form.get("code", "").strip()
+            if not rate_limit_or_abort("verify_otp", email, 8, 15 * 60):
+                return render_template("verify_email.html", email=email), 429
+            db_session = session_factory()
+            user = db_session.query(User).filter_by(email=email).first()
+            otp = (db_session.query(EmailVerificationOTP)
+                   .filter_by(user_id=user.id if user else None, used_at=None)
+                   .order_by(EmailVerificationOTP.created_at.desc()).first())
+            now = datetime.utcnow()
+            if not user or not otp or otp.expires_at < now or otp.attempts >= 5:
+                flash("Mã OTP không hợp lệ hoặc đã hết hạn. Hãy gửi lại mã mới.", "error")
+            elif not check_password_hash(otp.code_hash, code):
+                otp.attempts += 1
+                db_session.commit()
+                flash("Mã OTP không đúng.", "error")
+            else:
+                otp.used_at = now
+                user.is_email_verified = 1
+                if not db_session.query(TeamMember).filter_by(user_id=user.id).first():
+                    personal_team = Team(name=f"Không gian của {user.name}")
+                    db_session.add(personal_team)
+                    db_session.flush()
+                    db_session.add(TeamMember(team_id=personal_team.id, user_id=user.id, role="owner"))
+                db_session.commit()
+                flash("Xác nhận email thành công. Bạn có thể đăng nhập để tạo dự án đầu tiên.", "success")
+                return redirect(url_for("login"))
+        return render_template("verify_email.html", email=email)
+
+    @app.route("/verify-email/resend", methods=["POST"])
+    def resend_verification_email():
+        email = request.form.get("email", "").strip().lower()
+        if not rate_limit_or_abort("resend_otp", email, 3, 15 * 60):
+            return redirect(url_for("verify_email", email=email))
+        db_session = session_factory()
+        user = db_session.query(User).filter_by(email=email).first()
+        if not user or user.is_email_verified:
+            abort(404)
+        try:
+            issue_verification_otp(db_session, user)
+            flash("Đã gửi mã OTP mới.", "success")
+        except EmailDeliveryError as error:
+            flash(f"Không gửi được OTP: {error}", "error")
+        return redirect(url_for("verify_email", email=email))
+
+    @app.route("/forgot-password", methods=["GET", "POST"])
+    def forgot_password():
+        if request.method == "POST":
+            email = request.form.get("email", "").strip().lower()
+            if not rate_limit_or_abort("forgot_password", email, 3, 30 * 60):
+                return render_template("forgot_password.html"), 429
+            db_session = session_factory()
+            user = db_session.query(User).filter_by(email=email, is_email_verified=1).first()
+            if user:
+                try:
+                    issue_password_reset_otp(db_session, user)
+                except EmailDeliveryError:
+                    flash("Không thể gửi email lúc này. Hãy thử lại sau.", "error")
+                    return render_template("forgot_password.html")
+            flash("Nếu email tồn tại, mã đặt lại mật khẩu đã được gửi.", "success")
+            return redirect(url_for("reset_password", email=email))
+        return render_template("forgot_password.html")
+
+    @app.route("/reset-password", methods=["GET", "POST"])
+    def reset_password():
+        email = request.values.get("email", "").strip().lower()
+        if request.method == "POST":
+            password = request.form.get("password", "")
+            confirm = request.form.get("confirm_password", "")
+            code = request.form.get("code", "").strip()
+            if not rate_limit_or_abort("reset_otp", email, 8, 15 * 60):
+                return render_template("reset_password.html", email=email), 429
+            db_session = session_factory()
+            user = db_session.query(User).filter_by(email=email).first()
+            otp = (db_session.query(EmailVerificationOTP)
+                   .filter_by(user_id=user.id if user else None, purpose="password_reset", used_at=None)
+                   .order_by(EmailVerificationOTP.created_at.desc()).first())
+            if len(password) < 10 or len(password) > MAX_PASSWORD_LENGTH or password != confirm:
+                flash("Mật khẩu cần từ 10 đến 256 ký tự và phải khớp xác nhận.", "error")
+            elif not otp or otp.expires_at < datetime.utcnow() or otp.attempts >= 5 or not check_password_hash(otp.code_hash, code):
+                if otp:
+                    otp.attempts += 1
+                    db_session.commit()
+                flash("Mã OTP không hợp lệ hoặc đã hết hạn.", "error")
+            else:
+                otp.used_at = datetime.utcnow()
+                user.password_hash = hash_password(password)
+                db_session.commit()
+                flash("Đặt lại mật khẩu thành công. Hãy đăng nhập.", "success")
+                return redirect(url_for("login"))
+        return render_template("reset_password.html", email=email)
+
+    @app.route("/forgot-password/resend", methods=["POST"])
+    def resend_password_reset_otp():
+        email = request.form.get("email", "").strip().lower()
+        if not email:
+            flash("Thiếu email để gửi lại mã OTP.", "error")
+            return redirect(url_for("forgot_password"))
+        if not rate_limit_or_abort("forgot_password", email, 3, 30 * 60):
+            return redirect(url_for("reset_password", email=email))
+        db_session = session_factory()
+        user = db_session.query(User).filter_by(email=email, is_email_verified=1).first()
+        if user:
+            try:
+                issue_password_reset_otp(db_session, user)
+            except EmailDeliveryError:
+                flash("Không thể gửi email lúc này. Hãy thử lại sau.", "error")
+                return redirect(url_for("reset_password", email=email))
+        flash("Nếu email tồn tại, mã OTP mới đã được gửi.", "success")
+        return redirect(url_for("reset_password", email=email))
+
+    @app.route("/logout", methods=["POST"])
+    @login_required
+    def logout():
+        logout_user()
+        flask_session.clear()
+        return redirect(url_for("login"))

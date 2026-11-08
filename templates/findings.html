@@ -1,19 +1,97 @@
-{% extends "base.html" %}{% set active = 'findings' %}{% block content %}
-<div class="sub" style="margin:8px 0"><a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='informational', run_id=selected_run_id) }}">Xem cảnh báo thông tin (Informational)</a> · Không phải mức Low hay kết luận có lỗ hổng.</div>
-<div class="sub" style="margin:8px 0"><a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='unknown', run_id=selected_run_id) }}">Xem finding chưa xác định mức độ</a> · Không đồng nghĩa mức thấp.</div>
-<div class="sub" style="margin:8px 0">Cột “Căn cứ mức độ” cho biết mức nguồn và quy tắc quy đổi của từng finding. Critical hiện dựa trên điểm tối đa do OSV cung cấp (từ 9 đến 10); Bandit, Semgrep và ZAP không tự được nâng Critical chỉ vì thuộc một nhóm CWE. Cần kiểm chứng finding trước khi kết luận có thể khai thác.</div>
+{% extends "base.html" %}
+{% set active = 'findings' %}
+{% block content %}
+<div class="sub" style="display:flex;gap:12px;flex-wrap:wrap;margin:8px 0">
+  <a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='informational', run_id=selected_run_id) }}">Informational</a>
+  <a href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity='unknown', run_id=selected_run_id) }}">Chưa xác định mức độ</a>
+  <span title="Xem bảng bên dưới để biết nguồn và quy tắc chuẩn hoá mức độ.">Căn cứ mức độ có trong từng finding</span>
+</div>
+
 <details class="panel" style="padding:12px 16px;margin:10px 0">
   <summary>Bảng căn cứ phân loại mức độ theo công cụ</summary>
   <table>
     <tr><th>Công cụ</th><th>Dữ liệu nguồn</th><th>Quy đổi đang dùng</th><th>Tài liệu chính thức</th></tr>
     <tr><td>OSV-Scanner</td><td>Điểm max_severity trong nhóm do OSV trả về</td><td>9–10: Critical; 7–dưới 9: High; 4–dưới 7: Medium; trên 0–dưới 4: Low. Thiếu điểm hoặc điểm 0: chưa xác định.</td><td><a href="https://google.github.io/osv-scanner/output/" target="_blank" rel="noopener">OSV: trường CVSS trong output ↗</a><br><a href="https://www.first.org/cvss/v3.1/specification-document#5-qualitative-severity-rating-scale" target="_blank" rel="noopener">CVSS v3.1 · Bảng 14: ngưỡng điểm ↗</a></td></tr>
     <tr><td>Bandit</td><td>Severity và confidence của Bandit</td><td>HIGH/ MEDIUM/ LOW tương ứng High/Medium/Low; confidence là độ tin cậy, không phải mức độ.</td><td><a href="https://bandit.readthedocs.io/en/latest/formatters/json.html" target="_blank" rel="noopener">JSON output của Bandit ↗</a></td></tr>
-    <tr><td>Semgrep</td><td>Severity do rule trả về trong raw JSON của Semgrep</td><td>CRITICAL → Critical; HIGH hoặc ERROR → High; MEDIUM hoặc WARNING → Medium; LOW hoặc INFO → Low. Semgrep quy định ERROR/WARNING/INFO là nhãn tương thích cũ của HIGH/MEDIUM/LOW; SentriAI chỉ chuẩn hoá tên hiển thị, không tự tạo điểm CVSS. Raw JSON được lưu lại và mức hiển thị phải tái tính khớp với raw output mới được đưa vào tổng hợp.</td><td><a href="https://semgrep.dev/docs/writing-rules/rule-syntax" target="_blank" rel="noopener">Semgrep: severity và nhãn cũ ↗</a></td></tr>
+    <tr><td>Semgrep</td><td>Severity do rule trả về trong raw JSON của Semgrep</td><td>CRITICAL → Critical; HIGH hoặc ERROR → High; MEDIUM hoặc WARNING → Medium; LOW hoặc INFO → Low. SentriAI chỉ chuẩn hoá tên hiển thị, không tự tạo điểm CVSS.</td><td><a href="https://semgrep.dev/docs/writing-rules/rule-syntax" target="_blank" rel="noopener">Semgrep: severity và nhãn cũ ↗</a></td></tr>
     <tr><td>OWASP ZAP</td><td>Riskcode của alert</td><td>3 → High; 2 → Medium; 1 → Low; 0 → Informational. ZAP không tự gán Critical.</td><td><a href="https://github.com/zaproxy/zaproxy/blob/main/zap/src/main/java/org/parosproxy/paros/core/scanner/Alert.java" target="_blank" rel="noopener">Mã nguồn ZAP: riskcode ↗</a><br><a href="https://www.zaproxy.org/docs/desktop/start/features/alerts/" target="_blank" rel="noopener">Giải thích Alert của ZAP ↗</a></td></tr>
   </table>
-  <p class="sub">Các liên kết dẫn tới tài liệu của công cụ và chuẩn CVSS. Cột “Quy đổi đang dùng” là quy ước công khai của SentriAI để tổng hợp kết quả, không phải xác nhận lỗi có thể khai thác. CWE cho biết loại điểm yếu, không tự chứng minh tác động hay khả năng khai thác. Với OSV, điểm gắn với nhóm dữ liệu nguồn; xem từng finding để kiểm tra các ID và vector được cung cấp.</p>
 </details>
-{% if unverified_finding_count %}<div class="scan-note" style="margin:10px 0"><b>Minh bạch dữ liệu:</b> đã loại {{ unverified_finding_count }} bản ghi thiếu raw output scanner hoặc có mức độ không khớp dữ liệu gốc khỏi bảng, biểu đồ, báo cáo và dữ liệu cấp cho AI. Các bản ghi đó không được xem là kết quả quét đã đối chiếu.</div>{% endif %}
-<div class="page-heading"><div><div class="eyebrow">FINDING INBOX · {{ scope|upper }}</div><h2>{% if scope == 'dast' %}Lỗ hổng DAST{% elif scope == 'all' %}Finding lần quét gần nhất{% else %}Lỗ hổng mã nguồn & dependency{% endif %}</h2><p>{% if selected_run_id %}Đang xem lượt #{{ latest_run.display_number }}{% if latest_run.scan_scope == 'dast' %} · {{ latest_run.scan_profile|capitalize }}{% endif %}. {% endif %}Code Scan và DAST luôn được theo dõi độc lập theo từng lần quét.</p></div><div class="tool-tag">{{ findings|length }} findings</div></div>
-<div class="panel"><div class="filters"><a class="filter-chip {% if scope=='code' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Code Scan · SAST/SCA</a><a class="filter-chip {% if scope=='dast' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">DAST · ZAP</a><a class="filter-chip {% if scope=='all' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='all') }}">Tất cả scope</a>{% if selected_run_id %}<a class="filter-chip on" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id) }}">Lượt #{{ latest_run.display_number }}</a><a class="filter-chip" href="{{ url_for('findings_list', project_id=project.id, scope=scope) }}">Về lần mới nhất</a>{% endif %}</div><div class="filters" style="padding-top:0"><a class="filter-chip {% if change_filter=='new' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change='new') }}">Chỉ phát hiện thêm</a><a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change=change_filter) }}">Tất cả</a>{% for sev in ['critical','high','medium','low'] %}<a class="filter-chip {% if severity_filter==sev %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity=sev, run_id=selected_run_id, change=change_filter) }}">{{ sev|capitalize }}</a>{% endfor %}</div><table><tr><th>MỨC ĐỘ</th><th>FINDING</th><th>VỊ TRÍ</th><th>NGUỒN</th><th>CĂN CỨ MỨC ĐỘ</th><th>PHÂN CÔNG</th><th>TRẠNG THÁI</th></tr>{% for f in findings %}<tr class="finding-row" onclick="window.location.href='{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}'"><td><span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span></td><td>{{ f.title }}{% if f.occurrence_state=='new' %}<span class="tool-tag" style="margin-left:5px;color:var(--blue)">Mới</span>{% endif %}{% if duplicate_profile_notes.get(f.id) %}<span class="tool-tag" style="margin-left:5px;color:var(--ai)">{{ duplicate_profile_notes.get(f.id) }}</span>{% endif %}</td><td class="mono filepath">{{ f.file_path or '-' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</td><td><span class="tool-tag">{{ f.tool }}</span></td><td onclick="event.stopPropagation()">{% set grade = severity_evidence(f) %}<details><summary>{{ grade.original }}</summary><div class="sub">{{ grade.reason }}{% if grade.confidence %} · Confidence: {{ grade.confidence }}{% endif %}{% if grade.cwe %} · CWE: {{ grade.cwe }}{% endif %}</div></details></td><td>{{ f.assignee.name if f.assignee else 'Chưa giao' }}</td><td><span class="status-pill {{ f.status }}">{{ f.status }}</span></td></tr>{% else %}<tr><td colspan="7" class="filepath">Không có finding nào khớp bộ lọc.</td></tr>{% endfor %}</table></div>
+
+{% if unverified_finding_count %}
+<div class="scan-note" style="margin:10px 0"><b>Minh bạch dữ liệu:</b> đã loại {{ unverified_finding_count }} bản ghi thiếu raw output scanner hoặc có mức độ không khớp dữ liệu gốc khỏi bảng, biểu đồ, báo cáo và dữ liệu cấp cho AI. Các bản ghi đó không được xem là kết quả quét đã đối chiếu.</div>
+{% endif %}
+
+<div class="page-heading">
+  <div>
+    <div class="eyebrow">FINDING INBOX · {{ scope|upper }}</div>
+    <h2>{% if scope == 'dast' %}Evidence DAST{% elif scope == 'all' %}Finding lần quét gần nhất{% else %}Lỗ hổng mã nguồn & dependency{% endif %}</h2>
+    <p>{% if selected_run_id %}Đang xem lượt #{{ latest_run.display_number }}{% if latest_run.scan_scope == 'dast' %} · {{ latest_run.scan_profile|capitalize }}{% endif %}. {% endif %}Code Scan và DAST được theo dõi độc lập theo từng lượt quét.</p>
+  </div>
+  <div class="tool-tag">{% if evidence_instance_count != summary_finding_count %}{{ summary_finding_count }} rủi ro · {{ evidence_instance_count }} evidence{% else %}{{ evidence_instance_count }} findings{% endif %}</div>
+</div>
+
+{% if comparison_notes %}
+<div class="scan-note" style="margin:10px 0">
+  <b>Đối chiếu lượt quét:</b>
+  {% for note in comparison_notes %}<div class="sub" style="margin-top:4px">• {{ note }}</div>{% endfor %}
+</div>
+{% endif %}
+
+<div class="panel">
+  <div class="filters">
+    <a class="filter-chip {% if scope=='code' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='code') }}">Code Scan · SAST/SCA</a>
+    <a class="filter-chip {% if scope=='dast' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='dast') }}">DAST · ZAP</a>
+    <a class="filter-chip {% if scope=='all' and not selected_run_id %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope='all') }}">Tất cả scope</a>
+    {% if selected_run_id %}
+      <a class="filter-chip on" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id) }}">Lượt #{{ latest_run.display_number }}</a>
+      <a class="filter-chip" href="{{ url_for('findings_list', project_id=project.id, scope=scope) }}">Về lần mới nhất</a>
+    {% endif %}
+  </div>
+  <div class="filters" style="padding-top:0">
+    <a class="filter-chip {% if change_filter=='new' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change='new') }}" title="Chỉ hiện finding chỉ có ở lượt mới nhất của cùng luồng và cùng cấu hình">Chỉ phát hiện thêm</a>
+    <a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change=change_filter) }}">Tất cả</a>
+    {% for sev in ['critical','high','medium','low'] %}
+      <a class="filter-chip {% if severity_filter==sev %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity=sev, run_id=selected_run_id, change=change_filter) }}">{{ sev|capitalize }}</a>
+    {% endfor %}
+  </div>
+  <table>
+    <tr><th>MỨC ĐỘ</th><th>FINDING</th><th>VỊ TRÍ</th><th>NGUỒN</th><th>CĂN CỨ MỨC ĐỘ</th><th>ĐỐI CHIẾU</th><th>PHÂN CÔNG</th><th>TRẠNG THÁI XỬ LÝ</th></tr>
+    {% for f in findings %}
+    {% set comparison = comparison_states.get(f.id) %}
+    <tr class="finding-row" onclick="window.location.href='{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}'">
+      <td><span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span></td>
+      <td>
+        <div>{{ f.title }}</div>
+        {% if profile_evidence_notes.get(f.id) %}
+          <div class="sub" style="margin-top:4px" title="Cùng fingerprint nghĩa là cùng dấu hiệu chuẩn hoá trên cùng target. Baseline và Active vẫn là evidence riêng, không phải finding đã được xoá.">{{ profile_evidence_notes.get(f.id) }}</div>
+        {% endif %}
+      </td>
+      <td class="mono filepath">{{ f.file_path or '-' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</td>
+      <td><span class="tool-tag">{{ f.tool }}</span></td>
+      <td onclick="event.stopPropagation()">
+        {% set grade = severity_evidence(f) %}
+        <details><summary>{{ grade.original }}</summary><div class="sub">{{ grade.reason }}{% if grade.confidence %} · Confidence: {{ grade.confidence }}{% endif %}{% if grade.cwe %} · CWE: {{ grade.cwe }}{% endif %}</div></details>
+      </td>
+      <td>
+        {% if comparison == 'added' %}<span class="comparison-pill added">Phát hiện thêm</span>
+        {% elif comparison == 'existing' %}<span class="comparison-pill existing">Đã thấy ở lượt trước</span>
+        {% else %}<span class="sub">Chưa đối chiếu</span>{% endif %}
+      </td>
+      <td>{{ f.assignee.name if f.assignee else 'Chưa giao' }}</td>
+      <td><span class="status-pill {{ f.status }}">{{ finding_status_label(f.status) }}</span></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8" class="filepath">Không có finding nào khớp bộ lọc.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<style>
+  .comparison-pill{display:inline-flex;align-items:center;padding:4px 8px;border-radius:20px;font-size:10.5px;font-weight:700;white-space:nowrap}
+  .comparison-pill.added{background:#eaf4ff;color:var(--blue)}
+  .comparison-pill.existing{background:#f2f4f7;color:#66768c}
+</style>
 {% endblock %}

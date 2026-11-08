@@ -1,4 +1,4 @@
-# SentriAI — Project Context & 3-Month Development Plan
+﻿# SentriAI — Project Context & 3-Month Development Plan
 
 > **Mục đích của tài liệu này:** Đây là nguồn bối cảnh chính cho mọi AI hoặc thành viên phát triển dự án. Đọc tài liệu này trước khi đề xuất, sửa mã hay mở rộng chức năng. Không ghi token, mật khẩu, chat ID, webhook secret hoặc dữ liệu nhạy cảm vào tài liệu, source code hay commit.
 
@@ -27,9 +27,9 @@ SentriAI là ứng dụng web giúp một nhóm phát triển kết nối reposi
 | SAST | Bandit và Semgrep |
 | SCA | OSV-Scanner cho dependency vulnerability |
 | DAST | OWASP ZAP Baseline/passive mặc định; Active/Full Scan chỉ khi Owner xác nhận quyền và tác động |
-| Source control integration | GitHub webhook có HMAC SHA-256; có thể mở rộng GitHub App/API sau |
+| Source control integration | GitHub webhook có HMAC SHA-256; ghi nhận thay đổi rồi chờ người dùng xác nhận phạm vi quét |
 | Notification | Thông báo nội bộ theo project |
-| AI (kế hoạch) | LLM giải thích finding và đề xuất remediation, có redaction/cache/evaluation |
+| AI (Gemini, tùy chọn) | Giải thích và khắc phục nhanh/chi tiết có căn cứ evidence; redaction trước khi gửi, citation gate, quota-safe error và cache theo evidence |
 
 ## 3. Chức năng đã có
 
@@ -55,7 +55,7 @@ SentriAI là ứng dụng web giúp một nhóm phát triển kết nối reposi
 - Chuẩn hoá finding từ các tool về cấu trúc chung: tool, severity, title, file path, line number, rule ID, raw output.
 - Đọc code snippet quanh dòng bị cảnh báo.
 - Có nút quét thủ công.
-- GitHub webhook có xác thực `X-Hub-Signature-256`; nhận `push` và chạy scan nền.
+- GitHub webhook có xác thực `X-Hub-Signature-256`; nhận `push` ở nhánh mặc định, lưu danh sách file thêm/sửa/xóa và chờ Owner/Member chọn quét toàn commit hoặc chỉ phần thay đổi. Webhook không tự chạy Code Scan hay DAST.
 
 ### 3.4 Thông báo nội bộ
 
@@ -70,9 +70,8 @@ Các mục trong phần này là nền tảng. Không nên thêm nhiều UI/feat
 ### P0 — Độ đúng và an toàn
 
 1. **Fingerprint finding phải ổn định.**
-   - Hiện fingerprint tạo bằng Python `hash()`.
-   - `hash()` thay đổi giữa các process, nên sau khi restart server cùng finding có thể bị coi là lỗi mới và lỗi cũ bị coi là đã fix.
-   - Cần dùng SHA-256/BLAKE2 deterministic từ `tool + rule_id + file_path + line_number`.
+   - Đã dùng fingerprint deterministic từ các trường scanner đã chuẩn hóa, không dùng Python `hash()`.
+   - Khi evidence hoặc cấu hình scanner thay đổi, việc finding xuất hiện/không xuất hiện vẫn cần được đọc cùng trạng thái scan; không suy diễn “đã sửa” chỉ từ một lượt không thấy lại.
 
 2. **Không được coi scanner lỗi là scan rỗng.**
    - Nếu Bandit/Semgrep/OSV-Scanner chưa cài, timeout hoặc trả lỗi, hệ thống hiện có thể trả list rỗng.
@@ -95,8 +94,8 @@ Các mục trong phần này là nền tảng. Không nên thêm nhiều UI/feat
 
 ### P1 — Độ tin cậy vận hành
 
-1. Webhook scan không nên chạy bằng daemon thread trong process web; dùng job queue/worker.
-2. Lưu và deduplicate `X-GitHub-Delivery` để tránh scan lặp khi GitHub redeliver webhook.
+1. Code Scan chạy nền không nên chạy bằng daemon thread trong process web; dùng job queue/worker. Webhook chỉ ghi nhận thay đổi và chờ người dùng xác nhận.
+2. Lưu và deduplicate `X-GitHub-Delivery` để tránh tạo yêu cầu xác nhận lặp khi GitHub redeliver webhook.
 3. Quét đúng commit trong payload, không chỉ clone branch mới nhất vì push liên tiếp có thể gây lệch commit.
 4. Mở rộng trung tâm thông báo nội bộ khi job scan hoàn tất, không phụ thuộc người dùng có mở overview hay không.
 5. Thêm log có cấu trúc và trang theo dõi trạng thái job/tool scan.
@@ -125,11 +124,11 @@ Mục tiêu: biến dashboard một người dùng thành ứng dụng làm vi�
 | Developer | Xem finding, cập nhật trạng thái và remediation note |
 | Viewer | Chỉ xem dashboard, finding và report |
 
-> Quyền push source code là quyền của GitHub. SecPipe chỉ quản lý quyền trong SecPipe. Nếu muốn đồng bộ quyền push GitHub, làm bằng GitHub App/API như một phần mở rộng riêng, không phải core scope.
+> Quyền push source code là quyền của GitHub. SentriAI chỉ quản lý quyền trong SentriAI. Nếu muốn đồng bộ quyền push GitHub, làm bằng GitHub App/API như một phần mở rộng riêng, không phải core scope.
 
 ### 5.2 Phạm vi lỗ hổng, ngôn ngữ và giới hạn
 
-SecPipe **không đặt mục tiêu phát hiện toàn bộ lỗ hổng bảo mật**. Phạm vi của đề tài là hỗ trợ developer phát hiện, tổng hợp, triage và gợi ý khắc phục các nhóm lỗ hổng phổ biến có evidence từ scanner.
+SentriAI **không đặt mục tiêu phát hiện toàn bộ lỗ hổng bảo mật**. Phạm vi của đề tài là hỗ trợ developer phát hiện, tổng hợp, triage và gợi ý khắc phục các nhóm lỗ hổng phổ biến có evidence từ scanner.
 
 | Lớp kiểm tra | Nhóm lỗ hổng trong phạm vi | Công cụ/evidence |
 |---|---|---|
@@ -142,7 +141,7 @@ SecPipe **không đặt mục tiêu phát hiện toàn bộ lỗ hổng bảo m�
 
 1. **Python** — mức hỗ trợ mạnh nhất: Bandit chuyên cho Python, Semgrep và OSV-Scanner; phù hợp Flask/FastAPI/Django.
 2. **JavaScript/TypeScript** — Semgrep và OSV-Scanner khi repo có `package.json`/lockfile; phù hợp Node.js, Express, React/Vue frontend.
-3. **Các ngôn ngữ Semgrep hỗ trợ** như Java, Go, PHP, Ruby, C#, C/C++, Rust, Kotlin, Terraform/YAML/Dockerfile — hỗ trợ best-effort theo rule sẵn có; chưa có tool chuyên sâu và bộ test đánh giá riêng trong SecPipe.
+3. **Các ngôn ngữ Semgrep hỗ trợ** như Java, Go, PHP, Ruby, C#, C/C++, Rust, Kotlin, Terraform/YAML/Dockerfile — hỗ trợ best-effort theo rule sẵn có; chưa có tool chuyên sâu và bộ test đánh giá riêng trong SentriAI.
 4. **DAST không phụ thuộc ngôn ngữ backend**, nhưng chỉ áp dụng cho web application/API đang chạy qua HTTP/HTTPS.
 
 **Các giới hạn phải nêu rõ:**
@@ -150,7 +149,7 @@ SecPipe **không đặt mục tiêu phát hiện toàn bộ lỗ hổng bảo m�
 - Không cam kết phát hiện zero-day, mọi CVE hoặc mọi biến thể lỗ hổng.
 - Không thay thế manual penetration test, code review hoặc threat modeling.
 - Chưa phát hiện đáng tin cậy lỗi logic nghiệp vụ/phân quyền phức tạp (ví dụ bypass quy trình thanh toán, sai điều kiện giảm giá).
-- DAST hiện chưa đăng nhập bằng test account nên chưa quét khu vực sau login.
+- DAST tự chọn Form POST, API JSON/JWT/OAuth token hoặc đăng nhập trình duyệt từ form HTML, URL, metadata Code Scan và OpenAPI/Swagger JSON cùng phạm vi. Chỉ coi khu vực sau login đã được kiểm tra khi bước verify thành công; OAuth/SSO hoàn chỉnh, CAPTCHA, MFA, luồng nhiều bước và việc duy trì phiên xuyên suốt không được bảo đảm tự động.
 - Không tập trung vào mobile native, desktop, firmware, network/cloud/Kubernetes chuyên sâu.
 
 **Trọng tâm mạnh nhất của hệ thống:** Python web project và JavaScript/TypeScript web project có source trong Git repository, dependency manifest/lockfile rõ ràng và ứng dụng web/API có URL test/staging để quét ZAP. Giá trị chính là kết hợp evidence SAST + SCA + DAST, quản lý finding theo từng loại scan và dùng Gemini hỗ trợ triage/remediation; không phải tự phát minh scanner mới.
@@ -174,7 +173,7 @@ Mục tiêu: bổ sung kiểm tra ứng dụng đang chạy để bù cho điể
 **Giai đoạn 2 — chỉ làm khi giai đoạn 1 ổn định:**
 
 - Full/active scan chỉ khi Owner khởi chạy thủ công, có cảnh báo về phạm vi và rủi ro.
-- **Chưa làm — Authenticated DAST theo từng project:** mỗi target có thể dùng form login, API/JWT hoặc OAuth khác nhau, nên không có một luồng dùng chung. Khi triển khai cần lưu cấu hình riêng cho project (loại auth, URL/endpoint đăng nhập, field/JSON request, dấu hiệu đăng nhập thành công, allowlist route) và chỉ dùng test account riêng; không lưu/không dùng tài khoản production.
+- **Authenticated DAST theo từng project:** người dùng chỉ nhập URL login, URL GET verify và test account; hệ thống tự nhận diện Form POST, API JSON/JWT/OAuth token hoặc browser-login bằng bằng chứng cùng phạm vi. Credential được mã hóa khi lưu. Không hỗ trợ/không cam kết OAuth/SSO hoàn chỉnh, CAPTCHA, MFA/OTP, đăng nhập nhiều bước hoặc mọi cơ chế cookie/token riêng của ứng dụng.
 - Policy scan, thời lượng timeout, allowlist route và rate limit.
 
 > Chỉ quét ứng dụng/môi trường do team sở hữu hoặc được cấp phép rõ ràng. Không chạy active scan vào production mặc định.
@@ -202,14 +201,21 @@ Mục tiêu: giúp developer hiểu và xử lý finding nhanh hơn; LLM không 
 
 - Redact secret, token, password, private key và PII trước khi gửi LLM.
 - Không gửi toàn bộ repository.
-- Cache theo fingerprint + prompt version + model version.
+- Cache remediation theo fingerprint + evidence đã redaction + prompt version + model version; chỉ tái dùng câu trả lời đã qua citation gate và kiểm tra lại citation trước khi hiển thị.
 - Lưu metadata để truy vết, nhưng không lưu API key.
 - Người dùng review/approve mọi đề xuất; không tự sửa hay tự push code.
 - Có budget/rate limit và trạng thái lỗi provider.
 
 **Đánh giá cho báo cáo:** tạo bộ 20–30 finding có nhãn; chấm độ đúng kỹ thuật, mức hữu ích của remediation, thời gian phản hồi và tỷ lệ câu trả lời thiếu ngữ cảnh/hallucination.
 
-### 5.5 Lifecycle, policy và report
+### 5.5 Giới hạn kỹ thuật và hướng phát triển
+
+- `app.py` vẫn là composition root của Flask; phần xác thực, quét, DAST, phân tích repository, dịch vụ AI/báo cáo và routes đã được tách theo các package riêng. Hướng phát triển là tiếp tục giữ phụ thuộc một chiều, chỉ tách thêm khi có ranh giới trách nhiệm rõ ràng.
+- Database app hiện khởi tạo schema bằng SQLAlchemy `create_all` và migration nội bộ. Khi triển khai dài hạn/multi-user cần chuyển sang migration có version (ví dụ Alembic), có quy trình backup và rollback.
+- Citation gate chỉ kiểm tra citation trỏ tới evidence được cấp; không chứng minh toàn bộ suy luận hay bản vá của LLM là đúng. Developer vẫn phải review và quét/test lại sau khi sửa.
+- Endpoint inventory đo route ZAP đã quan sát, route từ Code Scan/OpenAPI chưa quan sát, và route cần dữ liệu mẫu. Nó không đo 100% coverage, cũng không thay thế kiểm thử nghiệp vụ hoặc pentest thủ công.
+
+### 5.6 Lifecycle, policy và report
 
 - Thay `ignored` bằng hoặc bổ sung `risk_accepted`: bắt buộc lý do, owner phê duyệt và expiry date; hết hạn thì mở lại.
 - Thêm remediation note và assignee cho finding.
@@ -246,7 +252,7 @@ Một feature được coi là hoàn tất khi có:
 
 - Unit test fingerprint/diff, bao gồm restart process và scanner failed/partial.
 - Test RBAC/IDOR/CSRF cho các route thay đổi dữ liệu.
-- Test webhook signature, duplicate delivery và scan đúng commit.
+- Test webhook signature, duplicate delivery, danh sách file thay đổi và quét đúng commit sau xác nhận.
 - Test parser/normalizer cho Bandit, Semgrep, OSV-Scanner và ZAP bằng fixture JSON.
 - Test LLM bằng mock, không gọi API thật.
 - Smoke test end-to-end cho create team → invite → scan → finding → triage → report.

@@ -23,9 +23,7 @@ def utcnow():
     return datetime.now(timezone.utc)
 
 
-# ---------------------------------------------------------------------------
-# USERS
-# ---------------------------------------------------------------------------
+# Users
 class User(Base, UserMixin):
     __tablename__ = "users"
 
@@ -36,10 +34,10 @@ class User(Base, UserMixin):
     is_email_verified = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
 
-    # 1 user có thể là thành viên của nhiều team (qua bảng trung gian TeamMember)
+    # Memberships through TeamMember.
     team_memberships = relationship("TeamMember", back_populates="user")
 
-    # 1 user có thể đổi trạng thái của nhiều finding
+    # Finding status changes.
     status_changes = relationship("FindingStatusLog", back_populates="changed_by_user")
 
     def __repr__(self):
@@ -62,9 +60,7 @@ class EmailVerificationOTP(Base):
     user = relationship("User")
 
 
-# ---------------------------------------------------------------------------
-# TEAMS
-# ---------------------------------------------------------------------------
+# Teams
 class Team(Base):
     __tablename__ = "teams"
 
@@ -79,13 +75,11 @@ class Team(Base):
         return f"<Team id={self.id} name={self.name}>"
 
 
-# ---------------------------------------------------------------------------
-# TEAM_MEMBERS - bảng trung gian, giữ quan hệ nhiều-nhiều + thuộc tính role
-# ---------------------------------------------------------------------------
+# Team membership
 class TeamMember(Base):
     __tablename__ = "team_members"
     __table_args__ = (
-        # 1 user chỉ có đúng 1 role trong 1 team, không cho thêm trùng
+        # One role per user and team.
         UniqueConstraint("team_id", "user_id", name="uq_team_user"),
     )
 
@@ -103,9 +97,7 @@ class TeamMember(Base):
         return f"<TeamMember team={self.team_id} user={self.user_id} role={self.role}>"
 
 
-# ---------------------------------------------------------------------------
-# PROJECTS
-# ---------------------------------------------------------------------------
+# Projects
 class Project(Base):
     __tablename__ = "projects"
 
@@ -113,25 +105,19 @@ class Project(Base):
     team_id = Column(Integer, ForeignKey("teams.id"), nullable=False)
     name = Column(String(150), nullable=False)
     repo_url = Column(String(500), nullable=False)
-    # Incremented when the project is pointed at another repository. This
-    # keeps route guidance from an earlier repository revision out of DAST
-    # without deleting the audit history the owner may still need to view.
+    # Isolates route guidance after a repository change.
     repository_generation = Column(Integer, nullable=False, default=1)
 
-    # PAT (Personal Access Token) của GitHub, cần mã hoá trước khi lưu -
-    # KHÔNG lưu plaintext, đây chỉ là cột chứa bản đã mã hoá
+    # Encrypted GitHub PAT only.
     github_token_enc = Column(Text, nullable=True)
 
-    # Secret dùng để xác thực webhook GitHub gọi vào (HMAC signature) -
-    # tự sinh ngẫu nhiên khi tạo project, KHÔNG để người dùng tự đặt
+    # Generated GitHub webhook secret.
     webhook_secret = Column(String(64), nullable=True)
 
     webhook_enabled = Column(Integer, default=0)  # 0/1, SQLite không có bool riêng
-    # Optional public HTTPS base URL used only to render the endpoint that
-    # GitHub calls. It may be a deployed domain or a temporary tunnel URL.
+    # Public HTTPS base for webhook display.
     webhook_public_base_url = Column(String(500), nullable=True)
-    # Owner-controlled scope for large repositories. Values are relative paths,
-    # one per line or comma-separated; the pipeline validates them after clone.
+    # Relative Code Scan scope.
     code_scan_include_paths = Column(Text, nullable=False, default="")
     code_scan_exclude_paths = Column(Text, nullable=False,
                                      default="node_modules,dist,build,.git,coverage,.venv,venv")
@@ -142,47 +128,37 @@ class Project(Base):
     # Existing projects must explicitly reconfirm authorization after upgrade.
     dast_authorized = Column(Integer, nullable=False, default=0)
     dast_profile = Column(String(20), nullable=False, default="baseline")
-    # New configurations use the automatic web flow.  Historic values such as
-    # ``web`` and ``openapi`` remain readable so older scan records retain an
-    # accurate snapshot.  An OpenAPI document is an optional discovery source,
-    # not a separate website architecture in the current UI.
+    # Automatic web flow; legacy values remain readable.
     dast_target_type = Column(String(20), nullable=False, default="web")
     dast_api_definition_url = Column(String(500), nullable=True)
-    # Traditional spider is fastest for HTML; client spider uses a real browser
-    # and is better suited to JavaScript-heavy SPA applications.
+    # Traditional handles HTML; client handles JS-heavy apps.
     dast_web_discovery = Column(String(20), nullable=False, default="traditional")
-    # Active Scan runtime/coverage trade-off selected by the project Owner.
-    # Baseline always remains a short passive scan.
+    # Owner-selected DAST time/coverage preset.
     dast_scan_preset = Column(String(20), nullable=False, default="balanced")
-    # SLA policy is intentionally project-scoped: different projects can have
-    # different risk tolerance without changing global application behaviour.
+    # Project-level remediation targets.
     sla_critical_hours = Column(Integer, nullable=False, default=24)
     sla_high_hours = Column(Integer, nullable=False, default=168)
     sla_medium_hours = Column(Integer, nullable=False, default=720)
     block_release_severity = Column(String(20), nullable=False, default="critical")
-    # Authenticated DAST is opt-in. Credentials are read from environment
-    # variables at scan time and never stored in this database.
+    # Encrypted opt-in credentials; legacy fields support migration.
     dast_auth_enabled = Column(Integer, nullable=False, default=0)
-    # form = conventional HTML POST; api_jwt = JSON login returning a token;
-    # oauth2_password = OAuth 2.0 password-grant form login returning a token.
+    # HTML form, JSON/JWT, or OAuth password flow.
     dast_auth_mode = Column(String(20), nullable=False, default="form")
     dast_auth_login_url = Column(String(500), nullable=True)
     dast_auth_verify_url = Column(String(500), nullable=True)
     dast_auth_username_env = Column(String(100), nullable=True)
     dast_auth_password_env = Column(String(100), nullable=True)
-    # Test-account credentials entered by an Owner are encrypted at rest.
-    # Legacy *_env columns are retained only so old SQLite databases migrate.
+    # Encrypted test account; legacy columns support migration.
     dast_auth_username_enc = Column(Text, nullable=True)
     dast_auth_password_enc = Column(Text, nullable=True)
-    # Conventional form-login field names.  They make authenticated ZAP scans
-    # explicit and avoid trying to infer credentials from a target application.
+    # Field names use safe same-scope evidence; credentials are never inferred.
     dast_auth_username_field = Column(String(100), nullable=True, default="email")
     dast_auth_password_field = Column(String(100), nullable=True, default="password")
-    # Optional form parameter that carries an anti-CSRF token. Kept blank for
-    # form logins that do not use a token (for example, simple lab apps).
+    # Optional anti-CSRF field name.
     dast_auth_csrf_field = Column(String(100), nullable=True)
-    # Dot path in the JSON response, e.g. ``authentication.token`` for Juice
-    # Shop. Header settings are used by both token API authentication modes.
+    # Safe literal form fields only; never secrets.
+    dast_auth_extra_fields = Column(Text, nullable=True)
+    # JSON token path and request header settings.
     dast_auth_token_path = Column(String(200), nullable=True, default="token")
     dast_auth_header_name = Column(String(100), nullable=True, default="Authorization")
     dast_auth_header_prefix = Column(String(100), nullable=True, default="Bearer ")
@@ -190,6 +166,7 @@ class Project(Base):
 
     team = relationship("Team", back_populates="projects")
     scan_runs = relationship("ScanRun", back_populates="project", cascade="all, delete-orphan")
+    pending_code_changes = relationship("PendingCodeChange", back_populates="project", cascade="all, delete-orphan")
     dast_endpoints = relationship("DastEndpointInventory", back_populates="project",
                                   cascade="all, delete-orphan")
 
@@ -213,11 +190,9 @@ class DastEndpointInventory(Base):
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     repository_generation = Column(Integer, nullable=False, default=1, index=True)
-    # target / extra are observed origins. auto is a repository route and is
-    # mapped only to the owner-authorized backend origin when appropriate.
+    # target/extra are origins; auto is a repository route.
     origin_scope = Column(String(12), nullable=False, default="target", index=True)
-    # Prevents an observation for an old target becoming a seed after target
-    # configuration changes. Code-derived auto entries use an empty key.
+    # Prevents stale target observations becoming seeds.
     target_key = Column(String(600), nullable=False, default="", index=True)
     method = Column(String(12), nullable=False, default="GET")
     path = Column(String(500), nullable=False)
@@ -239,34 +214,58 @@ class DastEndpointInventory(Base):
         return f"<DastEndpointInventory project={self.project_id} {self.method} {self.path}>"
 
 
-# ---------------------------------------------------------------------------
-# SCAN_RUNS - mỗi lần quét là 1 record, đây là nền tảng cho lịch sử + xu hướng
-# ---------------------------------------------------------------------------
+class PendingCodeChange(Base):
+    """A signed push awaiting a human decision about Code Scan scope.
+
+    GitHub supplies file names only; no source, credentials or webhook payload
+    is retained.  A newer pending push supersedes the older one on the same
+    project so users never accidentally scan a stale commit.
+    """
+    __tablename__ = "pending_code_changes"
+
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    before_commit = Column(String(40), nullable=True)
+    after_commit = Column(String(40), nullable=False, index=True)
+    branch = Column(String(200), nullable=False)
+    github_delivery_id = Column(String(100), nullable=True, index=True)
+    added_files_json = Column(Text, nullable=False, default="[]")
+    modified_files_json = Column(Text, nullable=False, default="[]")
+    removed_files_json = Column(Text, nullable=False, default="[]")
+    payload_incomplete = Column(Integer, nullable=False, default=0)
+    # pending -> scanning -> scanned/failed; superseded rows remain auditable.
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    selected_paths = Column(Text, nullable=True)
+    scan_run_id = Column(Integer, nullable=True, index=True)
+    received_at = Column(DateTime, default=utcnow, index=True)
+    reviewed_at = Column(DateTime, nullable=True)
+
+    project = relationship("Project", back_populates="pending_code_changes")
+
+    def __repr__(self):
+        return f"<PendingCodeChange project={self.project_id} commit={self.after_commit[:12]}>"
+
+
+# Scan history
 class ScanRun(Base):
     __tablename__ = "scan_runs"
 
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
-    # Immutable snapshot used only to isolate route/inventory guidance after
-    # the owner changes this project's repository URL.
+    # Isolates inventory after a repository change.
     repository_generation = Column(Integer, nullable=False, default=1, index=True)
 
     commit_hash = Column(String(40), nullable=True)
     # "push" | "manual" | "scheduled"
     trigger = Column(String(20), nullable=False, default="manual")
 
-    # queued | running | stopping | stopped | cancelling | cancelled | completed | partial | failed. A stopped/partial/failed run
-    # must never be used as the baseline for declaring older findings fixed.
+    # Incomplete runs never establish fixed findings.
     status = Column(String(20), nullable=False, default="queued")
-    # code = SAST/SCA, dast = OWASP ZAP. Keeping scopes separate prevents a
-    # DAST run from changing code-scan metrics or diff status.
+    # Keep Code Scan and DAST comparison streams separate.
     scan_scope = Column(String(20), nullable=False, default="code", index=True)
-    # code | baseline | active | legacy. DAST fingerprints are only comparable
-    # inside the same scan profile; Active and Baseline discover different URL
-    # sets and must never mark each other's findings fixed.
+    # Compare DAST only within the same profile.
     scan_profile = Column(String(20), nullable=False, default="code", index=True)
-    # Snapshot the DAST preset used by this run. It makes historical evidence
-    # reproducible when the project configuration changes later.
+    # Preserves the DAST preset for reproducible history.
     dast_scan_preset = Column(String(20), nullable=True)
     dast_target_snapshot = Column(String(500), nullable=True)
     # Immutable DAST input snapshot for a queued/history run.
@@ -277,6 +276,8 @@ class ScanRun(Base):
     dast_discovery_json = Column(Text, nullable=True)
     dast_preflight_json = Column(Text, nullable=True)
     # Immutable Code Scan scope snapshot for reproducible scan history.
+    # Full scans support project-wide comparisons; changed scans never do.
+    scan_mode = Column(String(20), nullable=False, default="full", index=True)
     code_scan_include_paths = Column(Text, nullable=True)
     code_scan_exclude_paths = Column(Text, nullable=True)
     code_coverage_json = Column(Text, nullable=True)
@@ -332,9 +333,7 @@ class ScanToolRun(Base):
     scan_run = relationship("ScanRun", back_populates="tool_runs")
 
 
-# ---------------------------------------------------------------------------
-# FINDINGS
-# ---------------------------------------------------------------------------
+# Findings
 class Finding(Base):
     __tablename__ = "findings"
 
@@ -344,8 +343,7 @@ class Finding(Base):
     # "bandit" | "semgrep" | "zap" | "osv-scanner"
     tool = Column(String(30), nullable=False)
 
-    # "critical" | "high" | "medium" | "low" - đã chuẩn hoá chung 1 thang
-    # giữa các tool (Bandit HIGH/MEDIUM/LOW, ZAP 0-3, ...)
+    # Shared severity scale across tools.
     severity = Column(String(20), nullable=False)
 
     # "new" | "in_progress" | "fixed" | "ignored"
@@ -356,22 +354,19 @@ class Finding(Base):
     line_number = Column(Integer, nullable=True)
     rule_id = Column(String(150), nullable=True)
 
-    # JSON thô từ tool gốc, lưu để LLM đọc lại giải thích khi cần
+    # Raw tool output for evidence and AI context.
     raw_output = Column(Text, nullable=True)
 
-    # Đoạn code xung quanh dòng lỗi (vài dòng trước/sau line_number), lấy từ
-    # repo thật tại thời điểm quét - dùng để hiển thị + làm ngữ cảnh cho LLM
+    # Nearby source from the scanned repository.
     code_snippet = Column(Text, nullable=True)
 
-    # LLM giải thích + gợi ý fix, sinh 1 lần rồi lưu lại (không gọi API lại mỗi lần xem)
+    # Cached AI explanation and remediation.
     ai_explanation = Column(Text, nullable=True)
 
-    # Mã định danh ổn định (hash của file_path + line_number + rule_id) -
-    # dùng để logic diff nhận ra đây là cùng 1 lỗi qua nhiều lần quét
+    # Stable cross-scan finding identity.
     fingerprint = Column(String(64), nullable=False, index=True)
 
-    # A finding record is an occurrence in one scan. These fields copy forward
-    # human workflow information when the same fingerprint reappears.
+    # Carries human triage across matching occurrences.
     occurrence_state = Column(String(20), nullable=False, default="new")  # new | existing
     assignee_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     due_at = Column(DateTime, nullable=True, index=True)
@@ -389,9 +384,7 @@ class Finding(Base):
         return f"<Finding id={self.id} tool={self.tool} severity={self.severity} status={self.status}>"
 
 
-# ---------------------------------------------------------------------------
-# FINDING_STATUS_LOG - lịch sử đổi trạng thái, tách riêng khỏi Finding
-# ---------------------------------------------------------------------------
+# Finding status history
 class FindingStatusLog(Base):
     __tablename__ = "finding_status_log"
 
@@ -444,7 +437,7 @@ class AIFeedback(Base):
 
 
 class AIExplanationVersion(Base):
-    """Immutable Gemini answers so a re-analysis never destroys prior evidence."""
+    """Immutable AI remediation/analysis answers linked to one evidence snapshot."""
     __tablename__ = "ai_explanation_versions"
 
     id = Column(Integer, primary_key=True)
@@ -452,10 +445,13 @@ class AIExplanationVersion(Base):
     requested_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     model_name = Column(String(120), nullable=False, default="gemini")
     prompt_version = Column(String(30), nullable=False, default="finding-v2")
+    # Cache key uses redacted evidence, prompt version, and model.
+    input_hash = Column(String(64), nullable=True, index=True)
+    # analysis is legacy; quick and detail are current views.
+    mode = Column(String(20), nullable=False, default="analysis", index=True)
     response = Column(Text, nullable=False)
     evidence_snapshot = Column(Text, nullable=True)
-    # Records the server-side citation gate at generation time. ``None`` is
-    # reserved for legacy answers created before evidence validation existed.
+    # Citation gate result; None is a legacy answer.
     citation_checked = Column(Integer, nullable=True)
     citation_verified = Column(Integer, nullable=True)
     citation_ids = Column(String(200), nullable=True)
@@ -496,6 +492,26 @@ class AIChatMessage(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
 
 
+class AIUsageEvent(Base):
+    """One provider-bound Gemini request, kept without prompt or secret data.
+
+    Chat history is not a reliable billing/control record: deterministic local
+    answers do not call Gemini and remediation answers can be served from the
+    evidence cache.  This small append-only record therefore tracks only a
+    request that is about to be sent to the model provider.
+    """
+    __tablename__ = "ai_usage_events"
+
+    id = Column(Integer, primary_key=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    action = Column(String(40), nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+    project = relationship("Project")
+    user = relationship("User")
+
+
 class AuditLog(Base):
     """Append-only record for security-relevant workspace changes."""
     __tablename__ = "audit_logs"
@@ -511,11 +527,8 @@ class AuditLog(Base):
     actor = relationship("User")
 
 
-# ---------------------------------------------------------------------------
-# Chạy trực tiếp file này để tạo database SQLite theo đúng schema
-# ---------------------------------------------------------------------------
+# Direct schema creation
 if __name__ == "__main__":
     engine = create_engine("sqlite:///app.db", echo=True)
     Base.metadata.create_all(engine)
-    print("\nĐã tạo xong app.db với 7 bảng: users, teams, team_members, "
-          "projects, scan_runs, findings, finding_status_log")
+    print("\nĐã tạo xong schema app.db.")

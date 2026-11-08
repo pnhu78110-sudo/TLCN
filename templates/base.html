@@ -22,28 +22,41 @@
   body,button,input,select,textarea{font-family:'Be Vietnam Pro',Arial,sans-serif!important}.mono,.eyebrow,.nav-label,.project-switcher label,.quick-card span,.quick-card strong,.stat .n{font-family:'JetBrains Mono',monospace!important}
   .stat.na .n{color:var(--muted);font-size:19px}.stat.na .l{font-size:9.5px}.ai-fab{position:fixed;z-index:50;right:25px;bottom:24px;width:54px;height:54px;display:grid;place-items:center;border:0;border-radius:18px;background:linear-gradient(135deg,var(--violet),#4d8ced);color:#fff;box-shadow:0 14px 30px rgba(78,91,204,.32);cursor:pointer;transition:.18s}.ai-fab svg{width:25px;height:25px;stroke:currentColor;stroke-width:1.9;fill:none;stroke-linecap:round;stroke-linejoin:round}.ai-fab:hover{transform:translateY(-3px) scale(1.03)}.ai-fab[aria-expanded="true"]{transform:scale(.94);opacity:.8}.ai-widget{position:fixed;z-index:49;right:25px;bottom:91px;width:min(390px,calc(100vw - 32px));height:min(560px,calc(100vh - 125px));display:none;flex-direction:column;overflow:hidden;border:1px solid #d9d3fc;border-radius:16px;background:#fff;box-shadow:0 22px 55px rgba(34,45,86,.2)}.ai-widget.open{display:flex}.ai-widget-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 15px;background:linear-gradient(115deg,#f5f3ff,#f3f8ff);border-bottom:1px solid #e5e3fb}.ai-widget-head strong{font-size:13px}.ai-widget-head small{display:block;margin-top:2px;color:var(--muted);font-size:10.5px}.ai-widget-close{border:0;background:transparent;color:var(--muted);font-size:19px;cursor:pointer}.ai-widget-log{min-height:0;flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:9px;background:#fcfcff}.ai-message{max-width:86%;padding:10px 11px;border:1px solid var(--border);border-radius:12px;background:var(--panel-2);white-space:pre-wrap;font-size:12px;line-height:1.55}.ai-message.user{align-self:flex-end;border-color:#c9ddff;background:#eef6ff}.ai-message.assistant{align-self:flex-start}.ai-widget-empty{margin:auto 0;color:var(--muted);font-size:12px;line-height:1.55}.ai-widget-form{display:flex;gap:8px;padding:11px;border-top:1px solid var(--line);background:#fff}.ai-widget-form textarea{min-height:39px;max-height:92px;flex:1;resize:vertical;border:1px solid #dbe3ef;border-radius:9px;padding:9px;font:12px 'Be Vietnam Pro',Arial,sans-serif;outline:0}.ai-widget-form textarea:focus{border-color:var(--violet);box-shadow:0 0 0 3px rgba(118,87,232,.1)}.ai-widget-send{align-self:end;border:0;border-radius:9px;padding:9px 11px;background:var(--violet);color:#fff;font:700 11px 'Be Vietnam Pro',Arial,sans-serif;cursor:pointer}.ai-widget-send:disabled{opacity:.6;cursor:not-allowed}
 </style>
+<link rel="stylesheet" href="{{ url_for('static', filename='app-motion.css') }}">
 </head>
 <body>
-<div class="app">
-  <aside class="sidebar">
-    <div class="brand"><div class="brand-mark"></div>SentriAI</div>
-    <div class="project-switcher"><label>DỰ ÁN HIỆN TẠI</label><select onchange="if(this.value) window.location.href=this.value">{% for item in available_projects %}<option value="{{ url_for('overview', project_id=item.id) }}" {% if item.id == project.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></div>
-    <nav>
-      <div class="nav-label">KHÔNG GIAN LÀM VIỆC</div>
-      <a class="nav-item {% if active=='overview' %}active{% endif %}" href="{{ url_for('overview', project_id=project.id) }}">Tổng quan</a>
-      {% if latest_scan_detail_run %}<a class="nav-item {% if active=='scan_detail' %}active{% endif %}" href="{{ url_for('overview', project_id=project.id, scan_detail=latest_scan_detail_run.id) }}">Chi tiết lượt quét</a>{% else %}<span class="nav-item nav-item-disabled" title="Chạy ít nhất một lượt quét để xem chi tiết">Chi tiết lượt quét</span>{% endif %}
-      <a class="nav-item {% if active=='findings' %}active{% endif %}" href="{{ url_for('findings_list', project_id=project.id) }}">Lỗ hổng phát hiện</a>
-      <a class="nav-item {% if active=='notifications' %}active{% endif %}" href="{{ url_for('project_notifications', project_id=project.id) }}">Thông báo{% if unread_notification_count %}<span class="notification-badge">{{ unread_notification_count }}</span>{% endif %}</a>
-      <a class="nav-item {% if active=='reports' %}active{% endif %}" href="{{ url_for('project_reports', project_id=project.id) }}">Báo cáo & biểu đồ</a>
-      {% if current_role == 'owner' %}<div class="nav-label" style="margin-top:16px">QUẢN TRỊ</div><a class="nav-item {% if active=='project_new' %}active{% endif %}" href="{{ url_for('create_project') }}">Tạo dự án</a><a class="nav-item {% if active=='team' %}active{% endif %}" href="{{ url_for('team_detail', team_id=project.team_id) }}">Team & phân quyền</a><a class="nav-item {% if active=='settings' %}active{% endif %}" href="{{ url_for('project_settings', project_id=project.id) }}">Cấu hình dự án</a>{% endif %}
-      <a class="nav-item {% if active=='dast_inventory' %}active{% endif %}" href="{{ url_for('dast_inventory', project_id=project.id) }}">Endpoint DAST</a>
-    </nav>
+<div class="app" id="app-shell">
+  <aside class="sidebar sidebar-collapsible" id="project-sidebar" aria-label="Điều hướng dự án">
+    <div class="sidebar-head">
+      <div class="brand"><div class="brand-mark"></div><span class="brand-name">SentriAI</span></div>
+      <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-label="Thu gọn điều hướng" aria-controls="project-navigation" aria-expanded="true"><span></span><span></span><span></span></button>
+    </div>
+    <div class="project-switcher"><label>DỰ ÁN HIỆN TẠI</label><select onchange="if(this.value) window.SentriMotion ? window.SentriMotion.navigate(this.value) : window.location.href=this.value">{% for item in available_projects %}<option value="{{ url_for('overview', project_id=item.id) }}" {% if item.id == project.id %}selected{% endif %}>{{ item.name }}</option>{% endfor %}</select></div>
     <div class="nav-user"><strong>{{ current_user.name }}</strong><span>{{ current_role|capitalize }}</span><form method="POST" action="{{ url_for('logout') }}"><button type="submit" class="logout-link">Đăng xuất</button></form></div>
   </aside>
   <div class="workspace">
-    <header class="topbar"><div><div class="eyebrow">SENTRIAI · SECURITY WORKSPACE</div><h1>{{ project.name }}</h1><div class="path mono">{{ project.repo_url }}</div></div>{% if current_role in ['owner', 'member'] %}<form method="POST" action="{{ url_for('scan_now', project_id=project.id) }}" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Đang quét...';"><button type="submit" class="scan-btn">Quét Code Scan</button></form>{% endif %}</header>
+    <header class="topbar"><div><div class="eyebrow">SENTRIAI · SECURITY WORKSPACE</div><h1>{{ project.name }}</h1><div class="path mono">{{ project.repo_url }}</div></div>{% if current_role in ['owner', 'member'] %}<form method="POST" action="{{ url_for('scan_now', project_id=project.id) }}" onsubmit="this.querySelector('button').disabled=true;this.querySelector('button').textContent='Đang quét...';"><button type="submit" class="scan-btn" title="Quét toàn repository ở commit mới nhất; nếu có GitHub push đang chờ, hãy xác nhận trong dashboard để quét đúng commit đó.">Quét toàn bộ Code</button></form>{% endif %}</header>
     <main class="main">{% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="flash-banner {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}{% block content %}{% endblock %}</main>
   </div>
+  <button id="sidebar-backdrop" class="sidebar-backdrop" type="button" aria-label="Đóng điều hướng" tabindex="-1"></button>
+  <nav id="project-navigation" class="sidebar-nav" aria-label="Điều hướng dự án">
+    <a class="nav-item {% if active=='overview' %}active{% endif %}" data-nav="overview" data-label="Tổng quan" href="{{ url_for('overview', project_id=project.id) }}" aria-label="Tổng quan" title="Tổng quan"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Tổng quan</span></a>
+    {% if latest_scan_detail_run %}
+      <a class="nav-item {% if active=='scan_detail' %}active{% endif %}" data-nav="scan-detail" data-label="Chi tiết lượt quét" href="{{ url_for('overview', project_id=project.id, scan_detail=latest_scan_detail_run.id) }}" aria-label="Chi tiết lượt quét" title="Chi tiết lượt quét"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Chi tiết lượt quét</span></a>
+    {% else %}
+      <span class="nav-item nav-item-disabled" data-nav="scan-detail" data-label="Chi tiết lượt quét" title="Chạy ít nhất một lượt quét để xem chi tiết"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Chi tiết lượt quét</span></span>
+    {% endif %}
+    <a class="nav-item {% if active=='findings' %}active{% endif %}" data-nav="findings" data-label="Lỗ hổng" href="{{ url_for('findings_list', project_id=project.id) }}" aria-label="Lỗ hổng phát hiện" title="Lỗ hổng phát hiện"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Lỗ hổng</span></a>
+    <a class="nav-item {% if active=='notifications' %}active{% endif %}" data-nav="notifications" data-label="Thông báo" href="{{ url_for('project_notifications', project_id=project.id) }}" aria-label="Thông báo" title="Thông báo"><span class="nav-glyph" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg></span><span class="nav-text">Thông báo</span>{% if unread_notification_count %}<span class="notification-badge">{{ unread_notification_count }}</span>{% endif %}</a>
+    <a class="nav-item {% if active=='reports' %}active{% endif %}" data-nav="reports" data-label="Báo cáo" href="{{ url_for('project_reports', project_id=project.id) }}" aria-label="Báo cáo" title="Báo cáo"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Báo cáo</span></a>
+    {% if current_role == 'owner' %}
+      <span class="sidebar-nav-separator" aria-hidden="true"></span>
+      <a class="nav-item {% if active=='project_new' %}active{% endif %}" data-nav="project-new" data-label="Tạo dự án" href="{{ url_for('create_project') }}" aria-label="Tạo dự án" title="Tạo dự án"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Tạo dự án</span></a>
+      <a class="nav-item {% if active=='team' %}active{% endif %}" data-nav="team" data-label="Team" href="{{ url_for('team_detail', team_id=project.team_id) }}" aria-label="Team và phân quyền" title="Team và phân quyền"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Team</span></a>
+      <a class="nav-item {% if active=='settings' %}active{% endif %}" data-nav="settings" data-label="Cấu hình" href="{{ url_for('project_settings', project_id=project.id) }}" aria-label="Cấu hình dự án" title="Cấu hình dự án"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Cấu hình</span></a>
+    {% endif %}
+    <a class="nav-item {% if active=='dast_inventory' %}active{% endif %}" data-nav="endpoint" data-label="Endpoint DAST" href="{{ url_for('dast_inventory', project_id=project.id) }}" aria-label="Endpoint DAST" title="Endpoint DAST"><span class="nav-glyph" aria-hidden="true"></span><span class="nav-text">Endpoint DAST</span></a>
+  </nav>
 </div>
 {% if current_role in ['owner', 'member'] %}
 <section id="ai-widget" class="ai-widget" aria-label="Trợ lý AI">
@@ -66,10 +79,39 @@
   fab.addEventListener('click', () => widget.classList.contains('open') ? hide() : open()); close.addEventListener('click', hide);
   const repositoryGuide = document.getElementById('ai-repository-guide');
   if (repositoryGuide) repositoryGuide.addEventListener('click', () => { input.value = 'Đọc repository GitHub đang cấu hình cho project này, rồi hướng dẫn tôi clone, cài dependencies, chạy app và lấy URL thực tế để cấu hình DAST. Chỉ nêu lệnh có căn cứ từ README hoặc manifest; nói rõ điều gì cần tự xác nhận.'; input.focus(); });
-  form.addEventListener('submit', async event => { event.preventDefault(); const message = input.value.trim(); if (!message) return; addMessage(message, 'user'); input.value = ''; send.disabled = true; send.textContent = '...'; const pending = addMessage('Gemini đang phân tích...', 'assistant'); try { const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message})}); const data = await response.json(); pending.remove(); addMessage(data.answer || data.error || 'Không nhận được phản hồi từ AI.', 'assistant'); } catch (_) { pending.remove(); addMessage('Không kết nối được với trợ lý AI. Hãy thử lại.', 'assistant'); } finally { send.disabled = false; send.textContent = 'Gửi'; input.focus(); } });
+  form.addEventListener('submit', async event => { event.preventDefault(); const message = input.value.trim(); if (!message) return; addMessage(message, 'user'); input.value = ''; send.disabled = true; send.textContent = '...'; const pending = addMessage('Trợ lý đang kiểm tra dữ liệu project...', 'assistant'); try { const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message})}); const data = await response.json(); pending.remove(); addMessage(data.answer || data.error || 'Không nhận được phản hồi từ AI.', 'assistant'); } catch (_) { pending.remove(); addMessage('Không kết nối được với trợ lý AI. Hãy thử lại.', 'assistant'); } finally { send.disabled = false; send.textContent = 'Gửi'; input.focus(); } });
 })();
 </script>
 {% endif %}
 {% block scripts %}{% endblock %}
+<script>
+(() => {
+  const shell = document.getElementById('app-shell');
+  const toggle = document.getElementById('sidebar-toggle');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  if (!shell || !toggle) return;
+
+  const compactScreen = window.matchMedia('(max-width: 700px)');
+  const storageKey = 'sentriai.sidebar.collapsed';
+  const applyState = collapsed => {
+    shell.classList.toggle('sidebar-collapsed', collapsed);
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-label', collapsed ? 'Mở điều hướng' : 'Thu gọn điều hướng');
+  };
+  const restoreState = () => {
+    const remembered = localStorage.getItem(storageKey) === 'true';
+    applyState(compactScreen.matches ? true : remembered);
+  };
+  toggle.addEventListener('click', () => {
+    const next = !shell.classList.contains('sidebar-collapsed');
+    applyState(next);
+    if (!compactScreen.matches) localStorage.setItem(storageKey, String(next));
+  });
+  backdrop?.addEventListener('click', () => applyState(true));
+  compactScreen.addEventListener?.('change', restoreState);
+  restoreState();
+})();
+</script>
+<script src="{{ url_for('static', filename='app-motion.js') }}" defer></script>
 </body>
 </html>

@@ -7,19 +7,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
-from diff_logic import diff_latest_two_runs
+from scanning.diff_logic import diff_latest_two_runs
 from models import Base, Finding, Project, ScanRun, Team
-from pipeline import ScannerError, _dast_seed_guidance, _finding_fingerprint, _redact_dast_payload, _recoverable_zap_xml_prolog_warning, _safe_dast_seed_url, _write_auto_dast_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin
-from dast_preflight import _OPENAPI_PROBE, _PROBE
-from db_migrations import migrate_schema
-from dast_coverage import compare_discovered_requests
-from pipeline import _read_discovered_requests
+from scanning.pipeline import ScannerError, _dast_seed_guidance, _dast_seed_url_from_inventory_path, _finding_fingerprint, _redact_dast_payload, _recoverable_zap_xml_prolog_warning, _safe_dast_seed_url, _write_auto_dast_plan, _write_client_spider_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin, zap_semantic_alert_key
+from dast.dast_preflight import _OPENAPI_PROBE, _PROBE
+from core.db_migrations import migrate_schema
+from dast.dast_coverage import compare_discovered_requests
+from scanning.pipeline import _read_discovered_requests
+from scanning.pipeline import run_zap_scan
 
 
 def test_stopped_zap_without_report_is_not_called_complete(monkeypatch):
-    from pipeline import ScanStopped, _scan_stop_check, run_zap_scan
-    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
-    monkeypatch.setattr("pipeline._run_interruptible", lambda *_args, **_kwargs:
+    from scanning.pipeline import ScanStopped, _scan_stop_check, run_zap_scan
+    monkeypatch.setattr("scanning.pipeline.ensure_docker_available", lambda: None)
+    monkeypatch.setattr("scanning.pipeline._run_interruptible", lambda *_args, **_kwargs:
                         (subprocess.CompletedProcess([], 1, "", ""), True))
     token = _scan_stop_check.set(lambda: False)
     try:
@@ -112,6 +113,25 @@ def test_dynamic_or_redacted_paths_are_never_reused_as_requestor_seed(tmp_path):
     assert requestor["requests"] == [{"url": target + "/products", "method": "GET"}]
 
 
+def test_dangerous_filename_routes_are_never_reused_as_requestor_seed(tmp_path):
+    target = "http://example.test"
+    for suffix in ("/logout.php", "/signout.html", "/delete-user", "/reset_token"):
+        assert _safe_dast_seed_url(target + suffix, (target,)) is None
+    plan = json.loads(open(_write_client_spider_plan(str(tmp_path), target, 1, 2), encoding="utf-8").read())
+    excluded = plan["env"]["contexts"][0]["excludePaths"][0]
+    assert re.match(excluded, target + "/logout.php")
+
+
+def test_inventory_seed_keeps_a_target_base_path_exactly_once():
+    target = "http://host.docker.internal/Project-Taaza/"
+    assert _dast_seed_url_from_inventory_path(
+        target, "/Project-Taaza/about.php", (target,)
+    ) == "http://host.docker.internal/Project-Taaza/about.php"
+    assert _dast_seed_url_from_inventory_path(
+        target, "/Project-Taaza/Project-Taaza/about.php", (target,)
+    ) is None
+
+
 def test_fast_guided_plan_keeps_traditional_crawler_for_mpa(tmp_path):
     path = _write_auto_dast_plan(
         str(tmp_path), "http://example.test", 1, 2, "active",
@@ -128,7 +148,7 @@ def test_fast_guided_plan_keeps_traditional_crawler_for_mpa(tmp_path):
 
 
 def test_demo_preset_has_an_explicit_one_minute_active_budget_and_keeps_discovery(tmp_path):
-    from pipeline import DAST_ACTIVE_PRESETS
+    from scanning.pipeline import DAST_ACTIVE_PRESETS
 
     assert DAST_ACTIVE_PRESETS["demo"] == {
         "spider_minutes": 1, "active_minutes": 1, "ajax": False,
@@ -190,12 +210,14 @@ def test_dast_seed_guidance_uses_previous_gets_and_static_routes_safely():
     guidance = _dast_seed_guidance(session, project.id, "http://host.docker.internal:5173",
                                     "http://host.docker.internal:5001")
     assert guidance["urls"] == [
-        "http://host.docker.internal:5173/orders",
         "http://host.docker.internal:5001/api/v1/reports",
+        "http://host.docker.internal:5173/orders",
     ]
     meta = guidance["metadata"]
     assert meta["previous_dast_run_id"] == previous.id and meta["code_run_id"] == code.id
     assert meta["from_previous_dast"] == 1 and meta["from_sast_priority_routes"] == 1
+    assert meta["from_unobserved_catalogue"] == 1
+    assert meta["from_observed_inventory"] == 1
     assert meta["skipped_dynamic_code_routes"] == 1
     assert meta["architecture_classification"] == "spa_separate_backend"
     assert meta["architecture_client_spider_hint"] is True
@@ -231,7 +253,7 @@ def test_dast_seed_guidance_uses_safe_site_tree_urls_when_har_is_unavailable():
 
 def test_fast_preflight_reuse_requires_recent_compatible_success():
     from datetime import datetime, timezone
-    from pipeline import _reusable_fast_preflight
+    from scanning.pipeline import _reusable_fast_preflight
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -369,10 +391,10 @@ def test_zap_phase_durations_excludes_log_data():
 
 def test_ajax_addon_check_fails_closed_without_real_addon(monkeypatch):
     from types import SimpleNamespace
-    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Client Side Integration\tclient\t1.0\n"))
+    monkeypatch.setattr("scanning.pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Client Side Integration\tclient\t1.0\n"))
     with pytest.raises(ScannerError, match="chưa có AJAX Spider"):
         _ensure_zap_ajax_spider("image")
-    monkeypatch.setattr("pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Ajax Spider\tspiderAjax\tv23.33.0\n"))
+    monkeypatch.setattr("scanning.pipeline.subprocess.run", lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="Ajax Spider\tspiderAjax\tv23.33.0\n"))
     _ensure_zap_ajax_spider("image")
 
 
@@ -384,17 +406,15 @@ def test_extra_origin_rejects_paths_queries_and_credentials(value):
 
 
 def test_extra_origin_api_jwt_rejected_before_zap(monkeypatch):
-    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
+    monkeypatch.setattr("scanning.pipeline.ensure_docker_available", lambda: None)
     with pytest.raises(ScannerError, match="Origin bổ sung"):
-        from pipeline import run_zap_scan
         run_zap_scan("http://localhost:5173", target_type="auto", extra_origin="http://localhost:5001",
                      auth={"mode": "api_jwt"})
 
 
 def test_browser_scan_rejects_verify_url_outside_all_authorized_origins(monkeypatch):
-    monkeypatch.setattr("pipeline.ensure_docker_available", lambda: None)
+    monkeypatch.setattr("scanning.pipeline.ensure_docker_available", lambda: None)
     with pytest.raises(ScannerError, match="phạm vi"):
-        from pipeline import run_zap_scan
         run_zap_scan("http://localhost:5173", target_type="auto", extra_origin="http://localhost:5001",
                      auth={"mode": "browser", "verify_url": "http://outside.test/me"})
 
@@ -437,6 +457,54 @@ def test_fingerprint_ignores_query_values_but_not_method_or_parameter():
     assert _finding_fingerprint(item("https://example.test/a?id=one")) == _finding_fingerprint(item("https://example.test/a?id=two"))
     assert _finding_fingerprint(item("https://example.test/a?id=one")) != _finding_fingerprint(item("https://example.test/a?id=one", "POST"))
     assert _finding_fingerprint(item("https://example.test/a?id=one")) != _finding_fingerprint(item("https://example.test/a?id=one", param="name"))
+
+
+def test_origin_configuration_alerts_are_grouped_but_route_findings_are_not():
+    def item(url, title, rule="10021"):
+        return {"tool": "zap", "file_path": url, "rule_id": rule, "title": title,
+                "raw": {"instance": {"method": "GET", "param": ""}}}
+
+    header = 'X-Content-Type-Options Header Missing'
+    assert _finding_fingerprint(item("https://example.test/a", header)) == _finding_fingerprint(
+        item("https://example.test/b", header)
+    )
+    assert _finding_fingerprint(item("https://example.test/a", header)) != _finding_fingerprint(
+        item("https://other.test/a", header)
+    )
+    assert _finding_fingerprint(item("https://example.test/a", "Absence of Anti-CSRF Tokens", "10202")) != _finding_fingerprint(
+        item("https://example.test/b", "Absence of Anti-CSRF Tokens", "10202")
+    )
+
+
+def test_semantic_zap_aggregation_requires_a_matching_safe_cause_marker():
+    def item(url, title, rule, instance):
+        return {"tool": "zap", "file_path": url, "rule_id": rule, "title": title,
+                "raw": {"instance": instance}}
+
+    cookie_a = item("https://example.test/a", "Cookie No HttpOnly Flag", "10010",
+                    {"method": "GET", "param": "PHPSESSID", "evidence": "not used for grouping"})
+    cookie_b = item("https://example.test/b", "Cookie No HttpOnly Flag", "10010",
+                    {"method": "GET", "param": "PHPSESSID", "evidence": "different secret-like value"})
+    different_cookie = item("https://example.test/c", "Cookie No HttpOnly Flag", "10010",
+                            {"method": "GET", "param": "remember_me"})
+    external_a = item("https://example.test/a", "Cross-Domain JavaScript Source File Inclusion", "10017",
+                      {"method": "GET", "evidence": "https://cdn.example.test/app.js"})
+    external_b = item("https://example.test/b", "Cross-Domain JavaScript Source File Inclusion", "10017",
+                      {"method": "GET", "evidence": "https://cdn.example.test/other.js"})
+    external_other = item("https://example.test/c", "Cross-Domain JavaScript Source File Inclusion", "10017",
+                          {"method": "GET", "evidence": "https://widgets.example.test/embed.js"})
+    csrf_a = item("https://example.test/a", "Absence of Anti-CSRF Tokens", "10202",
+                  {"method": "POST", "param": ""})
+    csrf_b = item("https://example.test/b", "Absence of Anti-CSRF Tokens", "10202",
+                  {"method": "POST", "param": ""})
+
+    assert _finding_fingerprint(cookie_a) == _finding_fingerprint(cookie_b)
+    assert _finding_fingerprint(cookie_a) != _finding_fingerprint(different_cookie)
+    assert _finding_fingerprint(external_a) == _finding_fingerprint(external_b)
+    assert _finding_fingerprint(external_a) != _finding_fingerprint(external_other)
+    assert _finding_fingerprint(csrf_a) != _finding_fingerprint(csrf_b)
+    assert zap_semantic_alert_key("Cookie No HttpOnly Flag", "https://example.test/a", "10010",
+                                  {"param": "unsafe value with space"}) is None
 
 
 def test_redaction_keeps_json_valid_even_for_special_character_passwords():
@@ -495,11 +563,11 @@ def test_auto_scan_stops_if_login_was_not_verified(monkeypatch):
                       dast_auth_enabled=1, dast_auth_username_enc="test-user", dast_auth_password_enc="test-password",
                       dast_auth_login_url="http://localhost:8000/login", dast_auth_verify_url="http://localhost:8000/me")
     session.add(project); session.commit()
-    monkeypatch.setattr("pipeline.decrypt_secret", lambda value: value)
-    monkeypatch.setattr("pipeline.run_dast_preflight", lambda *_args, **_kwargs: {
+    monkeypatch.setattr("scanning.pipeline.decrypt_secret", lambda value: value)
+    monkeypatch.setattr("scanning.pipeline.run_dast_preflight", lambda *_args, **_kwargs: {
         "checks": {"target": {"reachable": True}, "login": {"reachable": True}}, "auth_status": "unverified",
         "auth_diagnostic": {"verified": False, "reason": "authenticated_http_status", "http_status": 401}})
-    monkeypatch.setattr("pipeline.run_zap_scan", lambda *_args, **_kwargs: pytest.fail("unverified login must stop scan"))
+    monkeypatch.setattr("scanning.pipeline.run_zap_scan", lambda *_args, **_kwargs: pytest.fail("unverified login must stop scan"))
     run = run_full_scan(session, project, scan_scope="dast")
     assert run.status == "failed"
     assert "Chưa xác minh được đăng nhập" in run.error_message
@@ -540,4 +608,6 @@ def test_dast_diff_does_not_compare_different_targets():
     session.add(latest); session.flush()
     latest.created_at = previous.created_at + timedelta(seconds=1)
     session.commit()
-    assert diff_latest_two_runs(session, project.id, "dast", "active")["comparison_unavailable"] is True
+    result = diff_latest_two_runs(session, project.id, "dast", "active")
+    assert result["comparison_unavailable"] is True
+    assert result["comparison_status"] == "configuration_changed"

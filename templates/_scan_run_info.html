@@ -6,6 +6,15 @@
 </section>
 {% endif %}
 
+{% set failed_tools = run.tool_runs|selectattr('status', 'equalto', 'failed')|list %}
+{% if failed_tools %}
+<section class="panel scan-section scan-error">
+  <h3>Công cụ chưa hoàn tất</h3>
+  <p>Những công cụ khác vẫn có thể đã trả kết quả và được giữ lại. Đây không phải kết luận repository không có lỗi.</p>
+  <ul>{% for tool_run in failed_tools %}<li><b>{{ tool_run.tool }}</b>: {{ tool_run.error_message or 'Không có chẩn đoán an toàn được lưu.' }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+
 {% if run.scan_scope == 'code' %}
   {% if run.code_coverage %}
     {% set coverage = run.code_coverage %}
@@ -45,6 +54,7 @@
         <p>Đếm file trong bản clone trước khi chạy các công cụ; không tính metadata .git và symlink.</p></div></div>
       {% set initial = coverage.get('initial_repository') %}
       {% set scope_summary = coverage.get('sast_scope_summary') %}
+      {% if coverage.get('scan_mode') == 'changed' %}<div class="scan-notice"><b>Lượt quét phần thay đổi:</b> tổng file bên dưới là bản repository tại đúng commit này; Bandit/Semgrep chỉ chạy các file/thư mục đã xác nhận. Lượt này không thay thế số liệu toàn project, route dẫn đường DAST hoặc đối chiếu finding new/fixed.</div>{% endif %}
       <div class="scan-summary-grid scan-file-summary">
         <div class="scan-summary"><span>TỔNG FILE REPO BAN ĐẦU</span>
           {% if initial %}<strong>{{ '≥ ' if initial.incomplete else '' }}{{ initial.total }}</strong><small>{% if initial.incomplete %}Chưa đếm đầy đủ{% else %}Trước khi chạy tool và phân loại{% endif %}</small>
@@ -112,25 +122,27 @@
 
     {% set unresolved = namespace(count=0) %}
     {% for file in coverage.files %}
-      {% if file.get('sast_scope_group') in [none, 'eligible'] and (inventory_state(file.status['bandit']) in ['not_scanned', 'unknown'] or inventory_state(file.status['semgrep']) in ['not_scanned', 'unknown'] or inventory_state(file.status['osv-scanner']) in ['not_scanned', 'unknown']) %}
+      {% set bandit_state = inventory_state(file.status['bandit']) %}
+      {% set semgrep_state = inventory_state(file.status['semgrep']) %}
+      {% if file.get('sast_scope_group') in [none, 'eligible'] and (bandit_state == 'unknown' or semgrep_state == 'unknown') %}
         {% set unresolved.count = unresolved.count + 1 %}
       {% endif %}
     {% endfor %}
+    {% if unresolved.count %}
     <section class="panel scan-section" data-scan-table data-inventory-table data-inventory-mode="unrecorded">
       <div class="scan-section-head"><div><span class="scan-kicker">ĐỐI CHIẾU THEO CÔNG CỤ</span>
-        <h3>File và trạng thái theo từng công cụ</h3>
-        <p>{{ unresolved.count }} file trong danh sách đã lưu có ít nhất một công cụ chưa có bằng chứng riêng hoặc đã báo bỏ qua; các công cụ khác vẫn có thể đã ghi nhận file đó.</p></div>
+        <h3>File cần kiểm tra thêm</h3>
+        <p>{{ unresolved.count }} file trong phạm vi SAST có Bandit hoặc Semgrep chưa lưu được trạng thái riêng.</p></div>
       </div>
-      <div class="scan-note">Trạng thái xét theo <strong>từng công cụ</strong>: file trong bảng này vẫn có thể được công cụ khác ghi nhận. “Chưa xác định” không chứng minh file chưa được quét. OSV không cung cấp danh sách đầy đủ file đã kiểm tra.{% if coverage.truncated %} Danh sách bị giới hạn, không phản ánh toàn bộ repository.{% endif %}</div>
+      <div class="scan-note">Đây không phải bảng file đã quét lần nữa: chỉ liệt kê trường hợp SAST chưa có bằng chứng trạng thái. Không đưa OSV vào đối chiếu này vì OSV không cung cấp danh sách đầy đủ file dependency đã kiểm tra.{% if coverage.truncated %} Danh sách bị giới hạn, không phản ánh toàn bộ repository.{% endif %}</div>
       <div class="scan-toolbar" data-table-controls hidden>
         <label>Tìm file <input type="search" data-table-search placeholder="Nhập tên hoặc đường dẫn file"></label>
-        <label>Công cụ <select data-inventory-tool-filter><option value="all">Tất cả công cụ</option><option value="bandit">Bandit</option><option value="semgrep">Semgrep</option><option value="osv-scanner">OSV-Scanner</option></select></label>
-        <label>Trạng thái <select data-table-filter><option value="all">Tool chưa có bằng chứng riêng</option><option value="not_scanned">Tool bỏ qua / ngoài phạm vi</option><option value="unknown">Tool chưa xác định</option></select></label>
+        <label>Công cụ <select data-inventory-tool-filter><option value="all">Bandit hoặc Semgrep</option><option value="bandit">Bandit</option><option value="semgrep">Semgrep</option></select></label>
       </div>
       <div class="scan-table-wrap"><table class="scan-table">
         {{ inventory_head() }}<tbody>
           {% for file in coverage.files %}
-            {% if file.get('sast_scope_group') in [none, 'eligible'] and (inventory_state(file.status['bandit']) in ['not_scanned', 'unknown'] or inventory_state(file.status['semgrep']) in ['not_scanned', 'unknown'] or inventory_state(file.status['osv-scanner']) in ['not_scanned', 'unknown']) %}{{ inventory_row(file) }}{% endif %}
+            {% if file.get('sast_scope_group') in [none, 'eligible'] and (inventory_state(file.status['bandit']) == 'unknown' or inventory_state(file.status['semgrep']) == 'unknown') %}{{ inventory_row(file) }}{% endif %}
           {% endfor %}
         </tbody>
       </table></div>
@@ -138,6 +150,7 @@
       <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
       <p class="scan-footnote">Kiểm kê không bao gồm .git và symlink.{% if coverage.excludes %} Mẫu loại trừ cấu hình: {{ coverage.excludes|join(', ') }}.{% endif %}{% if coverage.routes %} Ứng viên route tĩnh: {{ coverage.routes['items']|length }}. {{ coverage.routes.notice }}{% if coverage.routes.truncated %} Danh sách bị giới hạn.{% endif %}{% endif %}</p>
     </section>
+    {% endif %}
     {% if coverage.get('sast_scope_summary') %}
     <section class="panel scan-section" data-scan-table>
       <div class="scan-section-head"><div><span class="scan-kicker">PHẠM VI SAST</span><h3>File theo cấu hình loại trừ hoặc ngoài phạm vi</h3>
@@ -159,7 +172,7 @@
 {% elif run.scan_scope == 'dast' %}
   {% if run.dast_discovery %}
   <div class="scan-summary-grid">
-    <div class="scan-summary"><span>FINDING SAU GỘP</span><strong>{{ run.evidence_findings|length }}</strong><small>{{ run.dast_finding_counts.security }} cảnh báo bảo mật · {{ run.dast_finding_counts.informational }} thông tin{% if run.dast_finding_counts.unknown %} · {{ run.dast_finding_counts.unknown }} chưa xác định{% endif %}{% if run.unverified_finding_count %} · loại {{ run.unverified_finding_count }} thiếu evidence{% endif %}</small></div>
+    <div class="scan-summary"><span>FINDING ĐÃ CHUẨN HOÁ</span><strong>{{ run.dast_summary_findings|length }}</strong><small>{{ run.dast_finding_counts.security }} rủi ro bảo mật · {{ run.dast_finding_counts.informational }} thông tin{% if run.dast_finding_counts.unknown %} · {{ run.dast_finding_counts.unknown }} chưa xác định{% endif %}{% if run.evidence_findings|length != run.dast_summary_findings|length %} · {{ run.evidence_findings|length }} evidence ZAP{% endif %}{% if run.unverified_finding_count %} · loại {{ run.unverified_finding_count }} thiếu evidence{% endif %}</small></div>
     <div class="scan-summary"><span>URL ĐÃ GHI NHẬN</span><strong>{{ run.dast_discovery.total }}</strong><small>Trong phạm vi, trước Active</small></div>
     <div class="scan-summary"><span>REQUEST ĐÃ QUAN SÁT</span><strong>{{ run.dast_discovery.requests.total if run.dast_discovery.get('requests') else '—' }}</strong><small>Method + đường dẫn trước Active</small></div>
   </div>
@@ -179,6 +192,7 @@
         <div class="scan-summary"><span>ƯU TIÊN SAST</span><strong>{{ guidance.from_sast_priority_routes or 0 }}</strong><small>Route cùng file có finding SAST</small></div>
       </div>
       {% if guidance.inventory_total is not none %}<div class="scan-note"><strong>Inventory tại thời điểm quét:</strong> {{ guidance.inventory_total }} endpoint đã lưu · {{ guidance.inventory_observed_by_zap or 0 }} từng được ZAP quan sát · {{ guidance.inventory_code_routes or 0 }} từ route code. Chỉ URL GET phù hợp phạm vi hiện tại mới trở thành seed.</div>{% endif %}
+      {% if guidance.discarded_malformed_inventory_paths %}<div class="scan-note"><strong>Đã làm sạch inventory:</strong> bỏ {{ guidance.discarded_malformed_inventory_paths }} đường dẫn cache lỗi do phiên bản cũ ghép lặp base path. Không xóa route Code Scan hay lịch sử scan.</div>{% endif %}
       {% if guidance.guided_fast %}<div class="scan-note"><strong>Quét có dẫn đường:</strong> giữ một crawler phù hợp để tiết kiệm thời gian nhưng vẫn khám phá URL mới; dữ liệu cũ chỉ là điểm bắt đầu. Lượt đầu hoặc khi không có URL dẫn đường sẽ dùng khám phá đầy đủ hơn.</div>{% endif %}
       <div class="scan-note"><strong>Giới hạn an toàn:</strong> chỉ dùng tối đa {{ guidance.limit }} URL GET, bỏ query/body, route động và đường dẫn có tên thao tác nguy hiểm. Hệ thống vẫn chạy khám phá mới để tránh tin hoàn toàn vào dữ liệu cũ.</div>
     </section>
@@ -225,7 +239,7 @@
       </table></div>
       <div class="scan-empty" data-table-empty hidden>Không có route khớp bộ lọc.</div>
       <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
-      <p class="scan-footnote">“Cùng file có finding SAST” chỉ là gợi ý, không chứng minh finding nằm trong route. Hệ thống không tự gửi request từ danh sách này.</p>
+      <p class="scan-footnote">“Cùng file có finding SAST” chỉ là gợi ý, không chứng minh finding nằm trong route. GET tĩnh, an toàn và chưa được ZAP quan sát có thể được đưa vào endpoint inventory để làm seed cho lượt DAST sau; các route ghi/động vẫn không tự gửi request.</p>
     </section>
   {% elif run.dast_discovery %}
     <section class="panel scan-section"><h3>Chưa có bảng đối chiếu route</h3><p>Chưa có đủ dữ liệu route từ Code Scan và danh sách request trước Active để đối chiếu. Điều này không có nghĩa là đã quét hết hoặc chưa quét.</p></section>
@@ -253,6 +267,19 @@
   {% if run.dast_discovery %}
     <section class="panel scan-section">
       <div class="scan-section-head"><div><span class="scan-kicker">DỮ LIỆU KHÁM PHÁ</span><h3>Phạm vi đã ghi nhận</h3><p>Số URL/request quan sát được không phải tổng số đã kiểm thử hay toàn bộ endpoint của ứng dụng.</p></div></div>
+      {% set seed = run.dast_discovery.get('seed_guidance', {}) %}
+      {% if seed %}
+      <details class="scan-disclosure">
+        <summary>DAST dẫn đường từ dữ liệu lượt trước · {{ seed.get('total', 0) }} GET an toàn</summary>
+        <p>Trước lượt này, inventory có {{ seed.get('inventory_total', 0) }} endpoint: {{ seed.get('inventory_observed_by_zap', 0) }} đã được ZAP quan sát, {{ seed.get('inventory_not_observed_before', 0) }} từ Code Scan/OpenAPI chưa quan sát, {{ seed.get('inventory_needs_manual_input_before', 0) }} cần dữ liệu mẫu hoặc thao tác nghiệp vụ.</p>
+        {% if seed.get('discarded_malformed_inventory_paths', 0) %}<p>Đã bỏ {{ seed.get('discarded_malformed_inventory_paths') }} đường dẫn cache lỗi do phiên bản cũ ghép lặp base path trước khi tính inventory của lượt này.</p>{% endif %}
+        <p>Đã dùng {{ seed.get('from_unobserved_catalogue', 0) }} GET từ Code Scan/OpenAPI chưa quan sát làm seed ưu tiên và {{ seed.get('from_observed_inventory', 0) }} GET đã biết làm seed dự phòng. ZAP vẫn chạy crawler để tự tìm URL mới; seed không thay thế khám phá tự động.</p>
+        {% if seed.get('inventory_observed_by_zap_after') is not none %}
+        <p>Sau lượt này: {{ seed.get('inventory_observed_by_zap_after', 0) }} endpoint đã ZAP quan sát · {{ seed.get('inventory_not_observed_after', 0) }} chưa quan sát · {{ seed.get('inventory_needs_manual_input_after', 0) }} cần dữ liệu mẫu/thao tác.</p>
+        {% endif %}
+        <p class="scan-footnote">“Đã ZAP quan sát” nghĩa là ZAP ghi request hoặc site tree; không tự chứng minh Active Scan đã thử mọi tham số hay endpoint an toàn để gọi.</p>
+      </details>
+      {% endif %}
       {% if run.dast_discovery.origins %}
       <div class="scan-table-wrap"><table class="scan-table"><thead><tr><th>Origin</th><th>URL đã ghi nhận</th></tr></thead><tbody>
         {% for origin in run.dast_discovery.origins %}<tr><td class="scan-path">{{ origin.origin }}</td><td>{{ origin.url_count }}{% if origin.url_count == 0 %} · cần kiểm tra kết nối và phạm vi{% endif %}</td></tr>{% endfor %}

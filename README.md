@@ -45,6 +45,21 @@ Mở trình duyệt tại <http://127.0.0.1:5000>.
 
 > `FLASK_SECRET_KEY` cần ổn định khi deploy thật. Không commit giá trị này vào source code.
 
+### Chạy production an toàn
+
+Trên môi trường HTTPS công khai, đặt các biến sau trước khi khởi động. `SENTRIAI_ENV=production` sẽ từ chối khởi động nếu `FLASK_SECRET_KEY` còn trống, quá ngắn hoặc dùng placeholder mẫu; cookie phiên cũng tự bật cờ `Secure`.
+
+```env
+SENTRIAI_ENV=production
+FLASK_SECRET_KEY=<chuỗi-ngẫu-nhiên-tối-thiểu-32-ký-tự>
+SECRETS_ENCRYPTION_KEY=<khóa-riêng-ổn-định-để-mã-hóa-credential>
+FLASK_COOKIE_SECURE=1
+DAST_ALLOW_PRIVATE_TARGETS=0
+SENTRIAI_MAX_REQUEST_BYTES=2097152
+```
+
+Không đặt các biến này ở chế độ production nếu app còn chạy HTTP thuần trên `localhost`: cookie `Secure` sẽ không được trình duyệt gửi lại. DAST local/lab giữ `DAST_ALLOW_PRIVATE_TARGETS=1`; production chỉ nên cho quét target public đã được ủy quyền.
+
 ## 2.1 Trợ lý Gemini AI (tùy chọn)
 
 SentriAI có thể dùng Gemini để giải thích một finding hoặc trò chuyện về các finding gần đây của **một project**. AI chỉ nhận metadata, snippet được giới hạn độ dài và lịch sử chat ngắn; không gửi toàn bộ repository.
@@ -64,7 +79,7 @@ python -m pip install -r requirements.txt
 python app.py
 ```
 
-Owner hoặc Member mở **Trợ lý AI** ở menu project để chat, hoặc vào chi tiết finding và bấm **Phân tích bằng Gemini**. Không dán token, mật khẩu hoặc dữ liệu nhạy cảm vào chat. Kết quả AI là gợi ý để developer kiểm tra lại, không tự động sửa code hay thay thế kết luận từ scanner.
+Owner hoặc Member mở **Trợ lý AI** ở menu project để chat, hoặc vào chi tiết finding để chọn **Khắc phục nhanh** hay **Khắc phục chi tiết**. Gemini chỉ nhận evidence đã giới hạn và redaction được chạy lại ngay trước khi gọi provider; citation phải trỏ tới evidence SentriAI đã cấp. Mọi lần gọi Gemini thật (chat, hỏi finding, khắc phục) dùng cùng giới hạn 12 lần/giờ theo user/project mặc định; có thể đặt `SENTRIAI_AI_HOURLY_LIMIT` từ 1–100. Câu trả lời trùng evidence/model/prompt version có thể được tái dùng sau khi kiểm tra citation lại và không tốn thêm quota. Không dán token, mật khẩu hoặc dữ liệu nhạy cảm vào chat. Kết quả AI là gợi ý để developer kiểm tra lại, không tự động sửa code hay thay thế kết luận từ scanner.
 
 ## 3. Tài khoản demo
 
@@ -123,7 +138,8 @@ https://my-project.onrender.com
 ```
 
 4. Tick **Bật DAST** và **Có quyền quét**.
-5. Lưu cấu hình, sau đó bấm **Quét ngay**.
+5. Lưu cấu hình, bấm **Kiểm tra sẵn sàng DAST** để kiểm tra Docker/ZAP và kết nối từ container mà không tạo lịch sử quét thất bại.
+6. Khi kết quả hợp lệ, bấm **Quét ngay**.
 
 ### Target localhost
 
@@ -162,14 +178,14 @@ Trước khi demo Active Scan, hãy reset **database test của chính ứng d�
 
 Owner vào **Team & phân quyền**, nhập email của người đã đăng ký/xác nhận OTP và chọn role.
 
-## 9. Báo cáo và biểu đồ
+## 9. Báo cáo
 
-Mở **Báo cáo & biểu đồ** trong sidebar của một project để xem dữ liệu từ Code Scan mới nhất cùng với DAST mới nhất của từng profile (Baseline và Active nếu có):
+Mở **Báo cáo** trong sidebar của một project để xem dữ liệu từ Code Scan mới nhất cùng với DAST mới nhất của từng profile (Baseline và Active nếu có):
 
 - Phân bố Critical/High/Medium/Low;
 - Trạng thái xử lý finding;
 - Finding theo Bandit, Semgrep, OSV-Scanner, ZAP;
-- Xu hướng tối đa 8 lần quét có kết quả; `ZAP-B` là Baseline, `ZAP-A` là Active.
+- Lịch sử tối đa 8 lượt quét có kết quả, tách rõ Code Scan, `DAST · BASELINE` và `DAST · ACTIVE`, số rủi ro nhóm và evidence thô từng lượt.
 
 Nút **Tải báo cáo PDF** tạo file PDF tiếng Việt trực tiếp. Nút **Tải .md** xuất Markdown để chỉnh sửa thêm trong VS Code. PDF dùng font Unicode mặc định của Windows; nếu deploy máy khác, cấu hình đường dẫn font qua `SECPIPE_PDF_FONT_PATH`. Báo cáo không thay thế penetration test thủ công.
 
