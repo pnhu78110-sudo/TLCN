@@ -92,6 +92,7 @@ Các mục trong phần này là nền tảng. Không nên thêm nhiều UI/feat
    - `SECRET_KEY` phải ổn định qua restart, không sinh mới mỗi lần chạy.
    - Bổ sung CSRF protection cho toàn bộ form POST.
    - Cấu hình cookie secure/HttpOnly/SameSite phù hợp môi trường production.
+   - Khi đặt sau Caddy/reverse proxy, chỉ tin `X-Forwarded-*` nếu đã khai báo đúng `SENTRIAI_TRUST_PROXY_HOPS`.
 
 ### P1 — Độ tin cậy vận hành
 

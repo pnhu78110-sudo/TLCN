@@ -60,6 +60,28 @@ SENTRIAI_MAX_REQUEST_BYTES=2097152
 
 Không đặt các biến này ở chế độ production nếu app còn chạy HTTP thuần trên `localhost`: cookie `Secure` sẽ không được trình duyệt gửi lại. DAST local/lab giữ `DAST_ALLOW_PRIVATE_TARGETS=1`; production chỉ nên cho quét target public đã được ủy quyền.
 
+### HTTPS production với Caddy
+
+Không đặt certificate vào Flask. Chạy SentriAI bằng Waitress ở loopback, sau đó để Caddy cấp/renew certificate và reverse proxy HTTPS. Đổi hostname trong `deployment/Caddyfile.example`, trỏ DNS của domain về server và mở các cổng 80/443.
+
+```env
+SENTRIAI_ENV=production
+FLASK_SECRET_KEY=<chuỗi-ngẫu-nhiên-ổn-định-tối-thiểu-32-ký-tự>
+SECRETS_ENCRYPTION_KEY=<khóa-mã-hóa-ổn-định>
+FLASK_COOKIE_SECURE=1
+SENTRIAI_TRUST_PROXY_HOPS=1
+SECPIPE_PUBLIC_URL=https://sentriai.example.com
+FLASK_HOST=127.0.0.1
+FLASK_DEBUG=0
+```
+
+```powershell
+.\.venv\Scripts\waitress-serve.exe --host=127.0.0.1 --port=5000 wsgi:app
+caddy run --config .\deployment\Caddyfile
+```
+
+`SENTRIAI_TRUST_PROXY_HOPS=1` chỉ dùng khi đúng một Caddy/reverse proxy đứng trước SentriAI. Giá trị mặc định là `0`, nên local HTTP và các luồng DAST/XAMPP không tin header proxy từ client. Không chạy `python app.py` cho deployment production; Flask debug server chỉ phù hợp phát triển.
+
 ## 2.1 Trợ lý Gemini AI (tùy chọn)
 
 SentriAI có thể dùng Gemini để giải thích một finding hoặc trò chuyện về các finding gần đây của **một project**. AI chỉ nhận metadata, snippet được giới hạn độ dài và lịch sử chat ngắn; không gửi toàn bộ repository.

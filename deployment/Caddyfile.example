@@ -1,0 +1,5 @@
+# Replace the hostname before using this file. Caddy obtains and renews the
+# public TLS certificate and redirects HTTP to HTTPS automatically.
+sentriai.example.com {
+    reverse_proxy 127.0.0.1:5000
+}

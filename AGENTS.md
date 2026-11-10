@@ -48,11 +48,11 @@ Trả lời người dùng bằng tiếng Việt rõ ràng, ưu tiên kết qu�
 
 ```powershell
 python -m pytest -q
-python -m compileall -q app.py core dast repository routes scanning services
+python -m compileall -q app.py wsgi.py core dast repository routes scanning services
 python -m pip check
 ```
 
-Lần kiểm tra đầy đủ gần nhất (10/11/2026): `283 passed, 29 skipped`. Các test skip cần Docker/ZAP hoặc live environment; không coi skip là pass live DAST.
+Lần kiểm tra đầy đủ gần nhất (10/11/2026): `284 passed, 29 skipped`. Các test skip cần Docker/ZAP hoặc live environment; không coi skip là pass live DAST.
 
 ## Tài liệu và tài nguyên ngoài source tree
 

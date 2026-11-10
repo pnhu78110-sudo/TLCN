@@ -51,7 +51,7 @@ from scanning.pipeline import (  # noqa: E402
 )
 from core.security import (MemoryRateLimiter, environment_is_production, rate_limiter,
                            security_response_headers, validate_production_debug,
-                           validate_production_secret)  # noqa: E402
+                           validate_production_secret, trusted_proxy_hops)  # noqa: E402
 from core.secrets_store import decrypt_secret, encrypt_secret  # noqa: E402
 from repository.push_changes import parse_selected_paths, summarize_push_payload  # noqa: E402
 
@@ -378,6 +378,15 @@ def test_security_deployment_helpers_fail_closed_only_in_production():
         validate_production_secret("too-short", {"SENTRIAI_ENV": "production"})
     validate_production_secret("x" * 32, {"SENTRIAI_ENV": "production"})
     assert "Strict-Transport-Security" in security_response_headers(https_enabled=True)
+
+
+def test_trusted_proxy_hops_is_explicit_and_bounded():
+    assert trusted_proxy_hops({}) == 0
+    assert trusted_proxy_hops({"SENTRIAI_TRUST_PROXY_HOPS": "1"}) == 1
+    with pytest.raises(RuntimeError, match="SENTRIAI_TRUST_PROXY_HOPS"):
+        trusted_proxy_hops({"SENTRIAI_TRUST_PROXY_HOPS": "outside"})
+    with pytest.raises(RuntimeError, match="SENTRIAI_TRUST_PROXY_HOPS"):
+        trusted_proxy_hops({"SENTRIAI_TRUST_PROXY_HOPS": "4"})
 
 
 def test_production_rejects_flask_debug():

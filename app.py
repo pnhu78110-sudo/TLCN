@@ -27,6 +27,7 @@ from flask import Flask, render_template, redirect, url_for, request, abort, jso
 from flask_login import login_required, current_user
 from sqlalchemy import create_engine, func
 from sqlalchemy.orm import sessionmaker, scoped_session
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from models import (
     Base, User, Team, TeamMember, Project, ScanRun, Finding, FindingStatusLog,
@@ -46,7 +47,7 @@ from services.ai_service import (AIServiceError, chat_prompt, generate_gemini_te
                         redact_sensitive_text, compact_assistant_reply)
 from core.security import (rate_limiter, client_address, environment_is_production,
                            security_response_headers, validate_production_debug,
-                           validate_production_secret)
+                           validate_production_secret, trusted_proxy_hops)
 from core.secrets_store import encrypt_secret, decrypt_secret
 from scanning.severity_evidence import severity_evidence, scanner_evidence_state
 from repository.route_inventory import suggest_auth_urls
@@ -77,6 +78,15 @@ from routes.finding_routes import register_finding_routes
 load_dotenv()
 
 app = Flask(__name__)
+_trusted_proxy_hops = trusted_proxy_hops()
+if _trusted_proxy_hops:
+    # Only enabled by an explicit deployment setting (for example one local Caddy proxy).
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=_trusted_proxy_hops,
+        x_proto=_trusted_proxy_hops,
+        x_host=_trusted_proxy_hops,
+    )
 app.jinja_env.globals["severity_evidence"] = severity_evidence
 app.jinja_env.globals["scanner_evidence_state"] = scanner_evidence_state
 

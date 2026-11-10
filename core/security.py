@@ -37,6 +37,24 @@ def environment_is_production(environ=None) -> bool:
     return value in {"production", "prod"}
 
 
+def trusted_proxy_hops(environ=None) -> int:
+    """Return explicitly configured reverse-proxy hops, defaulting to none.
+
+    Forwarded headers are user-controlled unless the application is actually
+    behind a known proxy. Keeping this opt-in prevents a direct client from
+    pretending that an HTTP request arrived over HTTPS.
+    """
+    environ = environ if environ is not None else os.environ
+    raw_value = str(environ.get("SENTRIAI_TRUST_PROXY_HOPS", "0")).strip()
+    try:
+        hops = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("SENTRIAI_TRUST_PROXY_HOPS must be an integer from 0 to 3.") from error
+    if not 0 <= hops <= 3:
+        raise RuntimeError("SENTRIAI_TRUST_PROXY_HOPS must be an integer from 0 to 3.")
+    return hops
+
+
 def validate_production_secret(secret: str | None, environ=None) -> None:
     """Fail closed when a public deployment has no durable session secret."""
     if not environment_is_production(environ):
