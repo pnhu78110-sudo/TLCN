@@ -106,7 +106,10 @@ class ReportService:
         severity_counts = {key: 0 for key in (
             "critical", "high", "medium", "low", "unknown", "informational"
         )}
-        status_counts = {key: 0 for key in ("new", "in_progress", "fixed", "ignored")}
+        status_counts = {key: 0 for key in (
+            "new", "assigned", "in_progress", "reassignment_requested",
+            "pending_verification", "fixed", "ignored",
+        )}
         tool_counts = {}
         for finding in latest_findings:
             if finding.severity in severity_counts:
@@ -273,7 +276,7 @@ class ReportService:
             f"- Thông tin (Informational, không phải Low): **{severity.get('informational', 0)}**",
             f"- Chưa xác định mức độ: **{severity.get('unknown', 0)}**",
             f"- Finding cần ưu tiên (Critical + High): **{data['open_high_count']}**",
-            f"- Trạng thái xử lý: Chờ triage {status['new']}, Đang xử lý {status['in_progress']}, Đã đánh dấu đã fix {status['fixed']}, Đã bỏ qua {status['ignored']}. “Đã đánh dấu đã fix” cần quét lại để kiểm chứng.",
+            f"- Trạng thái xử lý: Chưa phân công {status['new']}, Chờ nhận {status['assigned']}, Đang xử lý {status['in_progress']}, Yêu cầu giao lại {status['reassignment_requested']}, Chờ xác minh {status['pending_verification']}, Đã xác minh sửa {status['fixed']}, Bỏ qua có lý do {status['ignored']}.",
             "", "## 3. Kết quả theo công cụ", "", "| Công cụ | Số finding |", "|---|---:|",
         ])
         lines.extend(f"| {tool} | {count} |" for tool, count in data["tool_counts"].items())
@@ -427,7 +430,7 @@ class ReportService:
         story.extend([summary_table, Spacer(1, 8), Paragraph(
             f"Thông tin (Informational, không phải Low): {severity.get('informational', 0)}; chưa xác định mức độ: {severity.get('unknown', 0)}", normal_style),
             Spacer(1, 8), Paragraph(
-            f"Finding cần ưu tiên triage (Critical + High): <b>{data['open_high_count']}</b><br/>Trạng thái xử lý: Chờ triage {status['new']} · Đang xử lý {status['in_progress']} · Đã đánh dấu đã fix {status['fixed']} · Đã bỏ qua {status['ignored']}. “Đã đánh dấu đã fix” cần quét lại để kiểm chứng.", normal_style),
+            f"Finding cần ưu tiên triage (Critical + High): <b>{data['open_high_count']}</b><br/>Trạng thái xử lý: Chưa phân công {status['new']} · Chờ nhận {status['assigned']} · Đang xử lý {status['in_progress']} · Yêu cầu giao lại {status['reassignment_requested']} · Chờ xác minh {status['pending_verification']} · Đã xác minh sửa {status['fixed']} · Bỏ qua có lý do {status['ignored']}.", normal_style),
             Paragraph("3. Kết quả theo công cụ", heading_style)])
         tools = [[Paragraph("Công cụ", header_style), Paragraph("Số finding", header_style)]]
         tools.extend([[Paragraph(escape(tool), normal_style), str(count)] for tool, count in data["tool_counts"].items()])

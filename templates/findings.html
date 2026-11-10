@@ -49,7 +49,7 @@
     {% endif %}
   </div>
   <div class="filters" style="padding-top:0">
-    <a class="filter-chip {% if change_filter=='new' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change='new') }}" title="Chỉ hiện finding chỉ có ở lượt mới nhất của cùng luồng và cùng cấu hình">Chỉ phát hiện thêm</a>
+    <a class="filter-chip {% if change_filter=='discovered' %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change='discovered') }}" title="Code Scan: chỉ finding mới ở Full Scan tương thích. DAST: rủi ro được SentriAI quan sát lần đầu trên target hiện tại, không đếm trùng fingerprint Baseline/Active.">Rủi ro mới phát hiện</a>
     <a class="filter-chip {% if not severity_filter %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, run_id=selected_run_id, change=change_filter) }}">Tất cả</a>
     {% for sev in ['critical','high','medium','low'] %}
       <a class="filter-chip {% if severity_filter==sev %}on{% endif %}" href="{{ url_for('findings_list', project_id=project.id, scope=scope, severity=sev, run_id=selected_run_id, change=change_filter) }}">{{ sev|capitalize }}</a>
@@ -74,7 +74,8 @@
         <details><summary>{{ grade.original }}</summary><div class="sub">{{ grade.reason }}{% if grade.confidence %} · Confidence: {{ grade.confidence }}{% endif %}{% if grade.cwe %} · CWE: {{ grade.cwe }}{% endif %}</div></details>
       </td>
       <td>
-        {% if comparison == 'added' %}<span class="comparison-pill added">Phát hiện thêm</span>
+        {% if comparison == 'discovered' %}<span class="comparison-pill discovered">Mới phát hiện trên target</span>
+        {% elif comparison == 'added' %}<span class="comparison-pill added">Phát hiện thêm</span>
         {% elif comparison == 'existing' %}<span class="comparison-pill existing">Đã thấy ở lượt trước</span>
         {% else %}<span class="sub">Chưa đối chiếu</span>{% endif %}
       </td>
@@ -91,7 +92,7 @@
 {% block scripts %}
 <style>
   .comparison-pill{display:inline-flex;align-items:center;padding:4px 8px;border-radius:20px;font-size:10.5px;font-weight:700;white-space:nowrap}
-  .comparison-pill.added{background:#eaf4ff;color:var(--blue)}
+  .comparison-pill.added,.comparison-pill.discovered{background:#eaf4ff;color:var(--blue)}
   .comparison-pill.existing{background:#f2f4f7;color:#66768c}
 </style>
 {% endblock %}

@@ -4,10 +4,12 @@ from flask import abort, render_template, request
 from flask_login import current_user, login_required
 
 from scanning.diff_logic import diff_latest_two_runs
+from dast.dast_coverage import newly_discovered_dast_findings
 from dast.dast_config import matches_current_dast_target
 from models import (AIFeedback, AIExplanationVersion, Finding, FindingComment,
                     FindingStatusLog, Project, ScanRun)
 from services.ai_service import scanner_guidance
+from services.finding_verification import rescan_verification_state
 
 
 def register_finding_routes(
@@ -93,7 +95,7 @@ def register_finding_routes(
         if severity_filter:
             findings = [finding for finding in findings if finding.severity == severity_filter]
         change_filter = request.args.get("change")
-        if change_filter not in {None, "new"}:
+        if change_filter not in {None, "new", "discovered"}:
             abort(400)
         comparison_states, comparison_notes = {}, []
         for run in comparison_runs:
@@ -141,6 +143,33 @@ def register_finding_routes(
                 )
         if change_filter == "new":
             findings = [finding for finding in findings if comparison_states.get(finding.id) == "added"]
+        elif change_filter == "discovered":
+            # Dashboard discovery is broader than a same-profile diff: a risk
+            # first observed by Active is relevant even when Baseline cannot be
+            # used as its comparable predecessor. This remains read-only.
+            latest_dast_by_profile = {}
+            target_dast_runs = [
+                run for run in query.filter(ScanRun.scan_scope == "dast")
+                .order_by(ScanRun.created_at.desc()).all()
+                if (matches_current_dast_target(run, project.dast_target_url)
+                    and (run.scan_profile or "legacy") in {"baseline", "active"})
+            ]
+            for run in target_dast_runs:
+                if not is_empty_stopped_result(run):
+                    latest_dast_by_profile.setdefault(run.scan_profile or "legacy", run)
+            discovered_dast_ids = {
+                finding.id for finding in newly_discovered_dast_findings(
+                    list(latest_dast_by_profile.values()), target_dast_runs,
+                    evidence_backed_findings,
+                )
+            }
+            for finding_id in discovered_dast_ids:
+                comparison_states[finding_id] = "discovered"
+            findings = [
+                finding for finding in findings
+                if (finding.scan_run.scan_scope == "code" and comparison_states.get(finding.id) == "added")
+                or (finding.scan_run.scan_scope == "dast" and finding.id in discovered_dast_ids)
+            ]
         findings = sorted(findings, key=lambda finding: severity_order.get(finding.severity, 9))
         evidence_instance_count = len(findings)
         summary_finding_count = len(summary_representatives(findings))
@@ -205,6 +234,10 @@ def register_finding_routes(
         reappearance = manual_fixed_reappearance(db_session, finding)
         if reappearance:
             reappearance["assistant_question"] = reappearance_assistant_question(finding, reappearance)
+        verification_state = (
+            rescan_verification_state(db_session, finding)
+            if finding.status == "pending_verification" else None
+        )
         logs = (db_session.query(FindingStatusLog).filter_by(finding_id=finding_id)
                 .order_by(FindingStatusLog.changed_at.desc()).all())
         comments = (db_session.query(FindingComment).filter_by(finding_id=finding.id)
@@ -256,5 +289,5 @@ def register_finding_routes(
             related_dast_profiles=related_dast_profiles, scanner_guidance=scanner_guidance(finding),
             ai_versions=ai_versions, ai_remediations=ai_remediations,
             ai_quality_stats=ai_quality_stats(db_session, project_id), reappearance=reappearance,
-            dast_aggregation=dast_origin_aggregation(finding),
+            dast_aggregation=dast_origin_aggregation(finding), verification_state=verification_state,
         )

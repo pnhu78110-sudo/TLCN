@@ -18,7 +18,7 @@ import requests
 from urllib.parse import quote_plus, urlparse, urlsplit, urlunsplit, parse_qsl, unquote
 from datetime import datetime, timezone, timedelta
 
-from models import ScanRun, ScanToolRun, Finding, DastEndpointInventory
+from models import ScanRun, ScanToolRun, Finding, FindingStatusLog, Notification, DastEndpointInventory
 from repository.code_context import extract_snippet
 from core.secrets_store import decrypt_secret
 from dast.dast_preflight import probe_docker_urls, probe_openapi_spec
@@ -2716,6 +2716,7 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
         for prior in prior_findings:
             prior_by_fingerprint.setdefault(prior.fingerprint, prior)
         seen_fingerprints = set()
+        reobserved_pending_verifications = []
         # Keep ZAP instances; group approved semantic duplicates only.
         zap_instances = {}
         zap_affected_urls = {}
@@ -2742,7 +2743,15 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             due_at = prior.due_at if prior and prior.due_at else (
                 datetime.now(timezone.utc) + timedelta(hours=sla_hours) if sla_hours else None
             )
-            carried_status = prior.status if prior and prior.status in {"in_progress", "ignored"} else "new"
+            if prior and prior.status == "pending_verification":
+                # A completed compatible scan still seeing the fingerprint is
+                # evidence against verification, so carry it as active work.
+                carried_status = "in_progress"
+                reobserved_pending_verifications.append(prior)
+            else:
+                carried_status = (prior.status if prior and prior.status in {
+                    "assigned", "in_progress", "reassignment_requested", "ignored",
+                } else "new")
 
             raw = item["raw"]
             if item.get("tool") == "zap" and len(zap_instances[fingerprint]) > 1:
@@ -2778,6 +2787,7 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
                 fingerprint=fingerprint,
                 occurrence_state="existing" if prior else "new",
                 assignee_user_id=prior.assignee_user_id if prior else None,
+                assignment_due_at=prior.assignment_due_at if prior else None,
                 due_at=due_at,
             )
             session.add(finding)
@@ -2814,6 +2824,26 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
             session.query(ScanRun).filter(ScanRun.id == scan_run.id, ScanRun.status.in_(["running", "stopping", "cancelling"])).update(
                 {ScanRun.status: "failed" if stop_unconfirmed else "cancelled" if cancelling else "stopped", ScanRun.finished_at: finished, ScanRun.error_message: message},
                 synchronize_session=False)
+        elif final_status == "completed":
+            # A re-observed pending finding must return to active work rather
+            # than looking ready for a human to confirm as fixed.
+            handled_ids = set()
+            for prior in reobserved_pending_verifications:
+                if prior.id in handled_ids or prior.status != "pending_verification":
+                    continue
+                handled_ids.add(prior.id)
+                prior.status = "in_progress"
+                session.add(FindingStatusLog(
+                    finding_id=prior.id, old_status="pending_verification", new_status="in_progress",
+                    changed_by=None,
+                    note="Lượt quét hoàn tất vẫn quan sát cùng fingerprint; hệ thống đưa finding về Đang xử lý.",
+                ))
+                if prior.assignee_user_id:
+                    session.add(Notification(
+                        user_id=prior.assignee_user_id, project_id=project.id, finding_id=prior.id,
+                        kind="finding_rescan_still_present",
+                        message=f"Lượt quét lại vẫn thấy finding, cần xử lý tiếp: {prior.title[:240]}",
+                    ))
         # Persist reusable metadata only for non-cancelled scans.
         if not cancelling and not stop_unconfirmed:
             if (scan_scope == "code" and scan_run.scan_mode == "full" and

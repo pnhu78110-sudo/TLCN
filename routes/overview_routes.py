@@ -5,7 +5,8 @@ import json
 from flask import abort, render_template, request
 from flask_login import login_required
 
-from dast.dast_coverage import compare_dast_findings, compare_discovered_requests, summarize_dast_findings
+from dast.dast_coverage import (compare_dast_findings, compare_discovered_requests,
+                                newly_discovered_dast_findings, summarize_dast_findings)
 from dast.dast_config import matches_current_dast_target
 from dast.dast_endpoint_inventory import coverage_state, endpoint_inventory_summary
 from dast.dast_runtime import docker_runtime_status
@@ -189,11 +190,22 @@ def register_overview_routes(
             raw_diff.get("comparison_status") == "comparable" for raw_diff in raw_dast_diffs
         )
         code_new_count = len(code_diff["new"]) if code_comparison_ready else 0
-        dast_new_count = len(finding_summary_groups([
-            finding for raw_diff, diff in zip(raw_dast_diffs, dast_diffs)
-            if raw_diff.get("comparison_status") == "comparable"
-            for finding in diff["new"]
-        ]))
+        # This dashboard metric is intentionally broader than the per-profile
+        # diff: it shows risks first observed by any current Baseline/Active
+        # evidence stream on this target. It never writes finding status.
+        current_dast_runs = [
+            card["run"] for card in dast_profile_cards
+            if card["profile"] in {"baseline", "active"}
+        ]
+        target_dast_history = [
+            run for run in dast_runs
+            if (matches_current_dast_target(run, project.dast_target_url)
+                and (run.scan_profile or "legacy") in {"baseline", "active"})
+        ]
+        dast_discovered_findings = newly_discovered_dast_findings(
+            current_dast_runs, target_dast_history, evidence_backed_findings,
+        )
+        dast_new_count = len(finding_summary_groups(dast_discovered_findings))
         risk_groups = finding_summary_groups(current_security_findings)
         open_finding_count = sum(
             any(finding.severity != "informational" and finding.status not in {"fixed", "ignored"}

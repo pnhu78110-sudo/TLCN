@@ -82,10 +82,13 @@ app.jinja_env.globals["scanner_evidence_state"] = scanner_evidence_state
 
 # Workflow status is separate from scan comparison.
 FINDING_WORKFLOW_LABELS = {
-    "new": "Chờ triage",
+    "new": "Chưa phân công",
+    "assigned": "Chờ nhận việc",
     "in_progress": "Đang xử lý",
-    "fixed": "Đã đánh dấu đã fix",
-    "ignored": "Đã bỏ qua",
+    "reassignment_requested": "Yêu cầu giao lại",
+    "pending_verification": "Chờ xác minh",
+    "fixed": "Đã xác minh đã sửa",
+    "ignored": "Bỏ qua có lý do",
 }
 def finding_status_label(status: str | None) -> str:
     return FINDING_WORKFLOW_LABELS.get(status or "", "Chưa xác định")

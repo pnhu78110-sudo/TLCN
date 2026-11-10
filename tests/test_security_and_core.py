@@ -38,8 +38,9 @@ from services.ai_service import (finding_evidence_pack, generate_grounded_findin
                         validate_evidence_citations)  # noqa: E402
 from scanning.diff_logic import apply_diff_to_status, diff_latest_two_runs  # noqa: E402
 from core.db_migrations import migrate_schema  # noqa: E402
-from models import (AIChatMessage, AIExplanationVersion, AIUsageEvent, Base, DastEndpointInventory, Finding, FindingStatusLog,
-                    PendingCodeChange, Project, ScanRun, Team, TeamMember, User)  # noqa: E402
+from models import (AIChatMessage, AIExplanationVersion, AIUsageEvent, AuditLog, Base, DastEndpointInventory, Finding, FindingComment,
+                    FindingStatusLog, Notification, PendingCodeChange, Project, ScanRun, ScanToolRun, Team, TeamMember, User)  # noqa: E402
+from core.auth import hash_password  # noqa: E402
 from scanning.pipeline import (  # noqa: E402
     _find_dependency_line, _get_api_auth_header, _redact_scan_diagnostic, _write_client_spider_plan, ScanStopped,
     _scan_stop_check, _run_interruptible,
@@ -80,7 +81,9 @@ def test_extracted_route_modules_keep_public_endpoint_names():
         "github_webhook", "scan_now", "scan_confirmed_push_change", "scan_dast_now", "check_project_dast_readiness",
         "configure_dast",
         "stop_scan_run", "cancel_scan_run", "delete_scan_run", "delete_scan_history",
-        "assign_finding", "project_notifications", "read_all_notifications", "read_notification",
+        "assign_finding", "accept_finding_assignment", "decline_finding_assignment",
+        "request_finding_reassignment", "submit_finding_verification",
+        "project_notifications", "read_all_notifications", "read_notification",
         "add_finding_comment", "rate_ai_explanation", "update_status",
         "generate_finding_remediation", "generate_finding_explanation", "ask_ai_about_finding",
         "assistant_chat", "assistant_chat_history", "assistant_chat_message",
@@ -158,6 +161,169 @@ def test_owner_navigation_and_report_exports_share_the_live_data_flow():
     selected_pdf = client.get(f"/project/1/reports/pdf?run_id={scan_run_id}")
     assert selected_pdf.status_code == 200
     assert selected_pdf.data.startswith(b"%PDF")
+
+
+def test_assignment_requires_acceptance_then_owner_verification():
+    """A finding cannot become fixed before assignee evidence and owner review."""
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    owner = User(
+        name="Workflow Owner", email="workflow.owner@example.test",
+        password_hash=hash_password("owner-pass"), is_email_verified=1,
+    )
+    team = Team(name="Workflow Team")
+    db.add_all([owner, team])
+    db.flush()
+    db.add(TeamMember(team_id=team.id, user_id=owner.id, role="owner"))
+    project = Project(team_id=team.id, name="Workflow Project", repo_url="https://example.test/workflow")
+    db.add(project)
+    db.flush()
+    owner_id, team_id, project_id = owner.id, team.id, project.id
+    repository_generation = project.repository_generation
+    member = User(
+        name="Assignment Member", email="assignment.member@example.test",
+        password_hash=hash_password("member-pass"), is_email_verified=1,
+    )
+    db.add(member)
+    db.flush()
+    db.add(TeamMember(team_id=team_id, user_id=member.id, role="member"))
+    run = ScanRun(
+        project_id=project_id, repository_generation=repository_generation,
+        scan_scope="code", status="completed", created_at=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+    db.add(run)
+    db.flush()
+    finding = Finding(
+        scan_run_id=run.id, tool="bandit", severity="high", title="Assignment workflow test",
+        fingerprint="assignment-workflow-test", raw_output=json.dumps({"issue_severity": "HIGH"}),
+    )
+    db.add(finding)
+    db.commit()
+    member_id, run_id, finding_id = member.id, run.id, finding.id
+    SessionLocal.remove()
+
+    owner_client = app.test_client()
+    owner_token = session_csrf(owner_client)
+    assert owner_client.post("/login", data={
+        "email": "workflow.owner@example.test", "password": "owner-pass", "_csrf_token": owner_token,
+    }).status_code == 302
+    owner_token = session_csrf(owner_client)
+    due_value = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M")
+    assigned = owner_client.post(
+        f"/project/{project_id}/findings/{finding_id}/assign",
+        data={"assignee_user_id": member_id, "assignment_due_at": due_value,
+              "assignment_note": "Xử lý ở môi trường demo.", "_csrf_token": owner_token},
+    )
+    assert assigned.status_code == 302
+    db = SessionLocal()
+    assert db.get(Finding, finding_id).status == "assigned"
+    assert db.get(Finding, finding_id).assignment_due_at is not None
+    SessionLocal.remove()
+
+    member_client = app.test_client()
+    member_token = session_csrf(member_client)
+    assert member_client.post("/login", data={
+        "email": "assignment.member@example.test", "password": "member-pass", "_csrf_token": member_token,
+    }).status_code == 302
+    member_token = session_csrf(member_client)
+    accepted = member_client.post(
+        f"/project/{project_id}/findings/{finding_id}/assignment/accept",
+        data={"_csrf_token": member_token},
+    )
+    assert accepted.status_code == 302
+    submitted = member_client.post(
+        f"/project/{project_id}/findings/{finding_id}/submit-verification",
+        data={"verification_note": "Đã sửa, chạy test và quét lại ở môi trường thử nghiệm.",
+              "_csrf_token": member_token},
+    )
+    assert submitted.status_code == 302
+    db = SessionLocal()
+    assert db.get(Finding, finding_id).status == "pending_verification"
+    assert db.query(FindingComment).filter_by(finding_id=finding_id).count() == 1
+    assert db.query(Notification).filter_by(finding_id=finding_id, user_id=owner_id).count() >= 1
+    SessionLocal.remove()
+    detail = owner_client.get(f"/project/{project_id}/findings/{finding_id}")
+    assert detail.status_code == 200
+    assert "Chưa có lượt quét hoàn tất mới" in detail.get_data(as_text=True)
+
+    blocked = owner_client.post(
+        f"/project/{project_id}/findings/{finding_id}/status",
+        data={"status": "fixed", "reason": "Đã review thay đổi và đối chiếu kết quả kiểm thử.",
+              "_csrf_token": owner_token},
+    )
+    assert blocked.status_code == 302
+    db = SessionLocal()
+    assert db.get(Finding, finding_id).status == "pending_verification"
+    detected_rescan = ScanRun(
+        project_id=project_id, repository_generation=repository_generation,
+        scan_scope="code", scan_mode="full", status="completed",
+        created_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+    )
+    db.add(detected_rescan)
+    db.flush()
+    db.add(ScanToolRun(scan_run_id=detected_rescan.id, tool="bandit", status="completed"))
+    db.add(Finding(
+        scan_run_id=detected_rescan.id, tool="bandit", severity="high", title="Assignment workflow test",
+        fingerprint="assignment-workflow-test", raw_output=json.dumps({"issue_severity": "HIGH"}),
+    ))
+    db.commit()
+    detected_rescan_id = detected_rescan.id
+    SessionLocal.remove()
+
+    still_present = owner_client.post(
+        f"/project/{project_id}/findings/{finding_id}/status",
+        data={"status": "fixed", "reason": "Đối chiếu lượt quét lại.", "_csrf_token": owner_token},
+    )
+    assert still_present.status_code == 302
+    db = SessionLocal()
+    assert db.get(Finding, finding_id).status == "in_progress"
+    SessionLocal.remove()
+    resubmitted = member_client.post(
+        f"/project/{project_id}/findings/{finding_id}/submit-verification",
+        data={"verification_note": "Đã sửa lần hai và yêu cầu quét lại.", "_csrf_token": member_token},
+    )
+    assert resubmitted.status_code == 302
+
+    db = SessionLocal()
+    clean_rescan = ScanRun(
+        project_id=project_id, repository_generation=repository_generation,
+        scan_scope="code", scan_mode="full", status="completed",
+        created_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+    )
+    db.add(clean_rescan)
+    db.flush()
+    db.add(ScanToolRun(scan_run_id=clean_rescan.id, tool="bandit", status="completed"))
+    db.commit()
+    clean_rescan_id = clean_rescan.id
+    SessionLocal.remove()
+
+    verified = owner_client.post(
+        f"/project/{project_id}/findings/{finding_id}/status",
+        data={"status": "fixed", "reason": "Đã review thay đổi và đối chiếu lượt quét lại.",
+              "_csrf_token": owner_token},
+    )
+    assert verified.status_code == 302
+    db = SessionLocal()
+    try:
+        assert db.get(Finding, finding_id).status == "fixed"
+        assert db.query(FindingStatusLog).filter_by(finding_id=finding_id).count() >= 3
+        assert db.query(Notification).filter_by(finding_id=finding_id, user_id=member_id).count() >= 1
+    finally:
+        db.query(Notification).filter_by(finding_id=finding_id).delete()
+        db.query(FindingComment).filter_by(finding_id=finding_id).delete()
+        db.query(FindingStatusLog).filter_by(finding_id=finding_id).delete()
+        db.query(Finding).filter(Finding.scan_run_id.in_([run_id, detected_rescan_id, clean_rescan_id])).delete()
+        db.query(ScanToolRun).filter(ScanToolRun.scan_run_id.in_([run_id, detected_rescan_id, clean_rescan_id])).delete()
+        db.query(ScanRun).filter(ScanRun.id.in_([run_id, detected_rescan_id, clean_rescan_id])).delete()
+        db.query(AuditLog).filter_by(project_id=project_id).delete()
+        db.query(TeamMember).filter_by(team_id=team_id, user_id=member_id).delete()
+        db.query(TeamMember).filter_by(team_id=team_id, user_id=owner_id).delete()
+        db.query(Project).filter_by(id=project_id).delete()
+        db.query(Team).filter_by(id=team_id).delete()
+        db.query(User).filter_by(id=member_id).delete()
+        db.query(User).filter_by(id=owner_id).delete()
+        db.commit()
+        db.close()
 
 
 def test_dast_origin_aggregation_exposes_only_safe_count():
@@ -963,6 +1129,19 @@ def test_ai_explanation_migration_adds_reuse_hash_to_existing_database():
         indexes = {row[1] for row in connection.execute(text("PRAGMA index_list(ai_explanation_versions)"))}
     assert "input_hash" in columns
     assert "ix_ai_explanation_versions_input_hash" in indexes
+
+
+def test_finding_migration_adds_separate_assignment_deadline():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("""CREATE TABLE findings (
+            id INTEGER PRIMARY KEY, status VARCHAR(20), severity VARCHAR(20),
+            tool VARCHAR(30), raw_output TEXT
+        )"""))
+    migrate_schema(engine)
+    with engine.connect() as connection:
+        columns = {row[1] for row in connection.execute(text("PRAGMA table_info(findings)"))}
+    assert {"assignee_user_id", "assignment_due_at", "due_at"} <= columns
 
 
 def test_remediation_reuses_verified_matching_evidence_without_gemini(monkeypatch):

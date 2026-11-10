@@ -48,7 +48,7 @@
   <div class="stat med"><div class="n">{{ severity_counts.get('medium', 0) }}</div><div class="l">Medium</div></div>
   <div class="stat low"><div class="n">{{ severity_counts.get('low', 0) }}</div><div class="l">Low</div></div>
   <div class="stat low" title="Finding thiếu thông tin mức độ hợp lệ hoặc chưa được hệ thống nhận diện."><div class="n">{{ severity_counts.get('unknown', 0) }}</div><div class="l">Chưa xác định</div></div>
-  <div class="stat fixed"><div class="n">{{ fixed_count }}</div><div class="l">Đã đánh dấu đã fix</div></div>
+  <div class="stat fixed"><div class="n">{{ fixed_count }}</div><div class="l">Đã xác minh đã sửa</div></div>
 </div>
 
 {% for dast_card in dast_profile_cards %}
@@ -66,10 +66,10 @@
 {% endfor %}
 
 <div class="panel" style="padding:15px 17px;display:grid;grid-template-columns:repeat(4,1fr);gap:12px">
-  <div><div class="eyebrow">PHÁT HIỆN THÊM · ALL SCANS</div><strong style="font-size:22px">{{ code_new_count }} <span style="color:var(--text-dim)">/</span> {{ dast_new_count }}</strong><div class="sub">SAST/SCA / DAST{% if not code_comparison_ready and not dast_comparison_ready %} · cần 2 lượt hoàn tất tương thích để đối chiếu{% else %} · chỉ tính khi cùng luồng và cùng cấu hình; evidence Baseline/Active cùng fingerprint chỉ đếm một rủi ro{% endif %}</div><a class="sub" style="display:inline-block;margin-top:4px;color:var(--blue)" href="{{ url_for('findings_list', project_id=project.id, scope='all', change='new') }}">Xem evidence phát hiện thêm</a></div>
-  <div><div class="eyebrow">CẦN XỬ LÝ · ALL SCANS</div><strong style="font-size:22px">{{ open_finding_count }}</strong><div class="sub">rủi ro SAST/SCA và DAST chưa đóng; không cộng trùng Baseline/Active</div></div>
-  <div><div class="eyebrow">ĐÃ ĐÁNH DẤU ĐÃ FIX · ALL SCANS</div><strong style="font-size:22px;color:var(--fixed)">{{ confirmed_fixed_count }}</strong><div class="sub">trạng thái do người dùng cập nhật; cần quét lại để kiểm chứng</div></div>
-  <div><div class="eyebrow">SLA / RELEASE · ALL SCANS</div><strong style="font-size:16px;color:{% if overdue_count or release_blocked %}var(--crit){% else %}var(--fixed){% endif %}">{% if release_blocked %}Cần review{% else %}An toàn{% endif %}</strong><div class="sub">{{ overdue_count }} finding SAST/SCA/DAST quá hạn SLA</div></div>
+  <div><div class="eyebrow">RỦI RO MỚI · ALL SCANS</div><strong style="font-size:22px">{{ code_new_count }} <span style="color:var(--text-dim)">/</span> {{ dast_new_count }}</strong><div class="sub" title="Code Scan: Full Scan tương thích. DAST: fingerprint lần đầu quan sát trên target hiện tại.">SAST/SCA / DAST</div><a class="sub" style="display:inline-block;margin-top:4px;color:var(--blue)" href="{{ url_for('findings_list', project_id=project.id, scope='all', change='discovered') }}">Xem chi tiết</a></div>
+  <div><div class="eyebrow">CẦN XỬ LÝ · ALL SCANS</div><strong style="font-size:22px">{{ open_finding_count }}</strong><div class="sub">SAST/SCA + DAST · không đếm trùng</div></div>
+  <div><div class="eyebrow">ĐÃ XÁC MINH SỬA · ALL SCANS</div><strong style="font-size:22px;color:var(--fixed)">{{ confirmed_fixed_count }}</strong><div class="sub">Có quét lại tương thích</div></div>
+  <div><div class="eyebrow">SLA / RELEASE · ALL SCANS</div><strong style="font-size:16px;color:{% if overdue_count or release_blocked %}var(--crit){% else %}var(--fixed){% endif %}">{% if release_blocked %}Cần review{% else %}An toàn{% endif %}</strong><div class="sub">{{ overdue_count }} finding quá hạn SLA</div></div>
 </div>
 
 <div class="panel" style="padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px">

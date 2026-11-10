@@ -346,7 +346,8 @@ class Finding(Base):
     # Shared severity scale across tools.
     severity = Column(String(20), nullable=False)
 
-    # "new" | "in_progress" | "fixed" | "ignored"
+    # new | assigned | in_progress | reassignment_requested |
+    # pending_verification | fixed | ignored
     status = Column(String(20), nullable=False, default="new")
 
     title = Column(String(255), nullable=False)
@@ -369,6 +370,8 @@ class Finding(Base):
     # Carries human triage across matching occurrences.
     occurrence_state = Column(String(20), nullable=False, default="new")  # new | existing
     assignee_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    # Owner-set target for the current assignee. ``due_at`` remains the SLA deadline.
+    assignment_due_at = Column(DateTime, nullable=True, index=True)
     due_at = Column(DateTime, nullable=True, index=True)
 
     created_at = Column(DateTime, default=utcnow)

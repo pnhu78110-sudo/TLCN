@@ -1,6 +1,38 @@
 """Comparison of sanitized ZAP discovery summaries; not a coverage guarantee."""
 
 
+def newly_discovered_dast_findings(current_runs, all_target_runs, evidence_filter):
+    """Return fingerprint evidence first observed in one of ``current_runs``.
+
+    This is a dashboard discovery metric, deliberately different from the
+    same-profile DAST diff. It lets an Active scan contribute a risk that a
+    Baseline scan did not previously observe, while the same fingerprint seen
+    in either profile is returned only once. The helper is read-only: it never
+    changes finding workflow state and must not be used to verify a fix.
+    """
+    current_ids = {getattr(run, "id", None) for run in current_runs}
+    seen_fingerprints = set()
+    discovered = []
+
+    def _sort_key(run):
+        created = getattr(run, "created_at", None)
+        try:
+            timestamp = created.timestamp() if created is not None else 0
+        except (AttributeError, OSError, OverflowError, ValueError):
+            timestamp = 0
+        return timestamp, getattr(run, "id", 0) or 0
+
+    for run in sorted(all_target_runs, key=_sort_key):
+        for finding in evidence_filter(getattr(run, "findings", []) or []):
+            fingerprint = (getattr(finding, "fingerprint", None) or "").strip()
+            if not fingerprint:
+                continue
+            if getattr(run, "id", None) in current_ids and fingerprint not in seen_fingerprints:
+                discovered.append(finding)
+            seen_fingerprints.add(fingerprint)
+    return discovered
+
+
 def summarize_dast_findings(findings):
     """Separate information from security alerts without concealing unknowns."""
     counts = {"security": 0, "informational": 0, "unknown": 0}

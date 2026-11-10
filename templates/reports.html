@@ -76,20 +76,24 @@
   </section>
   <section class="panel report-card">
     <div class="panel-head"><div><h2>Trạng thái xử lý</h2><div class="sub">Workflow của các finding đang được tổng hợp.</div></div></div>
-    {% set status_total = report.status_counts.new + report.status_counts.in_progress + report.status_counts.fixed + report.status_counts.ignored %}
+    {% set status_waiting = report.status_counts.new + report.status_counts.assigned %}
+    {% set status_working = report.status_counts.in_progress + report.status_counts.reassignment_requested %}
+    {% set status_verifying = report.status_counts.pending_verification %}
+    {% set status_total = status_waiting + status_working + status_verifying + report.status_counts.fixed + report.status_counts.ignored %}
     {% set status_base = status_total if status_total else 1 %}
-    {% set status_new_end = (report.status_counts.new / status_base * 360)|round(2) %}
-    {% set status_progress_end = (status_new_end + report.status_counts.in_progress / status_base * 360)|round(2) %}
-    {% set status_fixed_end = (status_progress_end + report.status_counts.fixed / status_base * 360)|round(2) %}
+    {% set status_waiting_end = (status_waiting / status_base * 360)|round(2) %}
+    {% set status_working_end = (status_waiting_end + status_working / status_base * 360)|round(2) %}
+    {% set status_verifying_end = (status_working_end + status_verifying / status_base * 360)|round(2) %}
+    {% set status_fixed_end = (status_verifying_end + report.status_counts.fixed / status_base * 360)|round(2) %}
     <div class="donut-layout">
-      <div class="donut" style="{% if status_total %}background:conic-gradient(#8390a3 0deg {{ status_new_end }}deg,var(--cyan) {{ status_new_end }}deg {{ status_progress_end }}deg,var(--fixed) {{ status_progress_end }}deg {{ status_fixed_end }}deg,var(--low) {{ status_fixed_end }}deg 360deg){% else %}background:#edf1f6{% endif %}"><div><b>{{ status_total }}</b><small>finding</small></div></div>
+      <div class="donut" style="{% if status_total %}background:conic-gradient(#8390a3 0deg {{ status_waiting_end }}deg,var(--cyan) {{ status_waiting_end }}deg {{ status_working_end }}deg,#7657e8 {{ status_working_end }}deg {{ status_verifying_end }}deg,var(--fixed) {{ status_verifying_end }}deg {{ status_fixed_end }}deg,var(--low) {{ status_fixed_end }}deg 360deg){% else %}background:#edf1f6{% endif %}"><div><b>{{ status_total }}</b><small>finding</small></div></div>
       <div class="donut-legend">
-        {% for status,label,color in [('new','Chờ triage','#8390a3'),('in_progress','Đang xử lý','var(--cyan)'),('fixed','Đã đánh dấu đã fix','var(--fixed)'),('ignored','Đã bỏ qua','var(--low)')] %}
-        <div><i style="background:{{ color }}"></i><span>{{ label }}</span><b>{{ report.status_counts[status] }}</b></div>
+        {% for label,count,color in [('Chờ phân công/nhận',status_waiting,'#8390a3'),('Đang xử lý/giao lại',status_working,'var(--cyan)'),('Chờ xác minh',status_verifying,'#7657e8'),('Đã xác minh sửa',report.status_counts.fixed,'var(--fixed)'),('Bỏ qua có lý do',report.status_counts.ignored,'var(--low)')] %}
+        <div><i style="background:{{ color }}"></i><span>{{ label }}</span><b>{{ count }}</b></div>
         {% endfor %}
       </div>
     </div>
-    <div class="report-note">“Đã đánh dấu đã fix” là trạng thái workflow do người dùng cập nhật; cần quét lại đúng luồng để kiểm chứng finding không còn được scanner quan sát.</div>
+    <div class="report-note">“Đã xác minh sửa” chỉ do Owner xác nhận sau khi người xử lý gửi bằng chứng. Nên quét lại đúng luồng để kiểm tra finding không còn được scanner quan sát.</div>
   </section>
 </div>
 

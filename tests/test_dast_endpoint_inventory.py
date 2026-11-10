@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -9,6 +11,7 @@ from dast.dast_endpoint_inventory import (
     prune_repeated_scope_base_observations, refresh_endpoint_seed_safety,
     replace_code_route_entries, upsert_endpoint_entries,
 )
+from dast.dast_coverage import newly_discovered_dast_findings
 from models import Base, DastEndpointInventory, Project, ScanRun, Team
 from scanning.pipeline import _dast_seed_guidance
 
@@ -47,6 +50,36 @@ def test_inventory_bootstraps_safe_historic_dast_paths_and_reuses_them():
     assert endpoint_inventory_summary(session, project.id)["observed_by_zap"] == 3
     saved = session.query(DastEndpointInventory).filter_by(project_id=project.id, path="/app").one()
     assert saved.source_dast == 1 and saved.seed_eligible == 1
+
+
+def test_new_dast_discovery_counts_active_only_risks_without_touching_workflow():
+    """A dashboard discovery metric must not depend on same-profile diff state."""
+    now = datetime.now(timezone.utc)
+    old_baseline = SimpleNamespace(
+        id=1, created_at=now - timedelta(minutes=3),
+        findings=[SimpleNamespace(fingerprint="seen-in-baseline", status="pending_verification")],
+    )
+    latest_baseline = SimpleNamespace(
+        id=2, created_at=now - timedelta(minutes=2),
+        findings=[SimpleNamespace(fingerprint="seen-in-baseline", status="pending_verification")],
+    )
+    latest_active = SimpleNamespace(
+        id=3, created_at=now - timedelta(minutes=1),
+        findings=[
+            SimpleNamespace(fingerprint="seen-in-baseline", status="pending_verification"),
+            SimpleNamespace(fingerprint="active-only-risk", status="pending_verification"),
+        ],
+    )
+
+    discovered = newly_discovered_dast_findings(
+        [latest_baseline, latest_active],
+        [old_baseline, latest_baseline, latest_active],
+        lambda findings: findings,
+    )
+
+    assert [finding.fingerprint for finding in discovered] == ["active-only-risk"]
+    # The helper is read-only: it cannot mark a finding fixed/open/reassigned.
+    assert latest_active.findings[1].status == "pending_verification"
 
 
 def test_discovery_drops_a_path_created_by_duplicate_target_base_joining():

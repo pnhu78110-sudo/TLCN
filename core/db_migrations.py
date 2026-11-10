@@ -104,6 +104,7 @@ def migrate_schema(engine) -> None:
         if "findings" in tables:
             _add_column_if_missing(connection, "findings", "occurrence_state", "occurrence_state VARCHAR(20) NOT NULL DEFAULT 'new'")
             _add_column_if_missing(connection, "findings", "assignee_user_id", "assignee_user_id INTEGER")
+            _add_column_if_missing(connection, "findings", "assignment_due_at", "assignment_due_at DATETIME")
             _add_column_if_missing(connection, "findings", "due_at", "due_at DATETIME")
             # Reclassify only raw-evidenced legacy ZAP informational alerts.
             if engine.dialect.name == "sqlite":

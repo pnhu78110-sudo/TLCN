@@ -37,25 +37,56 @@
   </section>
 
   <section class="panel">
-    <div class="panel-head"><h2>Phân công, trạng thái xử lý & SLA</h2></div>
+    <div class="panel-head"><h2>Phân công, workflow & thời hạn</h2></div>
     <div style="padding:16px">
       <p class="sub">Người xử lý</p><b>{{ finding.assignee.name if finding.assignee else 'Chưa phân công' }}</b>
-      <p class="sub" style="margin-top:13px">Hạn xử lý</p><b class="mono">{{ finding.due_at|vn_time if finding.due_at else 'Không áp dụng' }}</b>
-      <p class="sub" style="margin-top:13px">Trạng thái xử lý là do người dùng cập nhật; không tự chứng minh finding đã biến mất sau khi quét lại.</p>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:13px">
+        <div><p class="sub">Hạn giao việc</p><b class="mono">{{ finding.assignment_due_at|vn_time if finding.assignment_due_at else 'Chưa đặt' }}</b></div>
+        <div><p class="sub">Hạn SLA</p><b class="mono">{{ finding.due_at|vn_time if finding.due_at else 'Không áp dụng' }}</b></div>
+      </div>
+      <p class="sub" style="margin-top:13px">Hạn giao việc do Owner đặt cho người xử lý; SLA là mục tiêu theo mức độ và không tự thay đổi khi giao lại.</p>
+
       {% if current_role == 'owner' %}
-      <form method="POST" action="{{ url_for('assign_finding', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:14px">
-        <select name="assignee_user_id" required style="flex:1"><option value="">Chọn người xử lý</option>{% for member in assignable_members %}<option value="{{ member.user_id }}" {% if finding.assignee_user_id == member.user_id %}selected{% endif %}>{{ member.user.name }} · {{ member.role }}</option>{% endfor %}</select><button class="mini-btn">Giao việc</button>
-      </form>
+      <details style="margin-top:13px" {% if finding.status in ['new', 'reassignment_requested'] %}open{% endif %}>
+        <summary><b>{{ 'Giao lại finding' if finding.assignee else 'Giao finding' }}</b></summary>
+        <form method="POST" action="{{ url_for('assign_finding', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:8px;margin-top:10px">
+          <select name="assignee_user_id" required><option value="">Chọn người xử lý</option>{% for member in assignable_members %}<option value="{{ member.user_id }}" {% if finding.assignee_user_id == member.user_id %}selected{% endif %}>{{ member.user.name }} · {{ member.role }}</option>{% endfor %}</select>
+          <label class="sub">Hạn giao việc <input type="datetime-local" name="assignment_due_at" required></label>
+          <textarea name="assignment_note" maxlength="1000" rows="2" style="width:100%;resize:vertical" placeholder="Ghi chú/lý do giao lại (bắt buộc khi đổi người xử lý)"></textarea>
+          <button class="mini-btn" style="justify-self:start">{{ 'Giao lại và chờ nhận' if finding.assignee else 'Giao và chờ nhận' }}</button>
+        </form>
+      </details>
       {% endif %}
-      {% if current_role in ['owner', 'member'] and integrity.severity_consistent %}
-      <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:flex;gap:8px;margin-top:12px">
-        <select name="status" style="flex:1">
-          {% if current_role == 'owner' %}<option value="new" {% if finding.status == 'new' %}selected{% endif %}>Chờ triage</option>{% endif %}
-          <option value="in_progress" {% if finding.status == 'in_progress' %}selected{% endif %}>Đang xử lý</option>
-          {% if current_role == 'owner' %}<option value="fixed" {% if finding.status == 'fixed' %}selected{% endif %}>Đã đánh dấu đã fix</option><option value="ignored" {% if finding.status == 'ignored' %}selected{% endif %}>Đã bỏ qua</option>{% endif %}
-        </select><button class="mini-btn">Cập nhật</button>
-      </form>
-      {% elif current_role in ['owner', 'member'] %}<p class="sub">AI bị tắt với bản ghi chưa được đối chiếu raw output scanner.</p>{% endif %}
+
+      {% if finding.assignee_user_id == current_user.id and finding.status == 'assigned' %}
+      <div class="workflow-action" style="margin-top:13px">
+        <b>Bạn được giao finding này.</b><div class="sub">Hãy nhận việc hoặc từ chối kèm lý do để Owner giao lại.</div>
+        <form method="POST" action="{{ url_for('accept_finding_assignment', project_id=project.id, finding_id=finding.id) }}" style="margin-top:8px"><button class="mini-btn">Nhận xử lý</button></form>
+        <form method="POST" action="{{ url_for('decline_finding_assignment', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:9px"><textarea name="reason" required maxlength="1000" rows="2" style="width:100%;resize:vertical" placeholder="Lý do từ chối nhận việc"></textarea><button class="btn-danger" style="justify-self:start">Từ chối giao việc</button></form>
+      </div>
+      {% elif finding.assignee_user_id == current_user.id and finding.status == 'in_progress' %}
+      <div class="workflow-action" style="margin-top:13px">
+        <b>Đang xử lý</b><div class="sub">Khi hoàn tất, gửi cách sửa hoặc kết quả test để Owner xác minh.</div>
+        <form method="POST" action="{{ url_for('submit_finding_verification', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:8px"><textarea name="verification_note" required maxlength="2000" rows="3" style="width:100%;resize:vertical" placeholder="Ví dụ: commit/diff đã sửa, test đã chạy, kết quả quét lại..."></textarea><button class="mini-btn" style="justify-self:start">Gửi để Owner xác minh</button></form>
+        <form method="POST" action="{{ url_for('request_finding_reassignment', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:9px"><textarea name="reason" required maxlength="1000" rows="2" style="width:100%;resize:vertical" placeholder="Lý do cần giao lại finding"></textarea><button class="btn-danger" style="justify-self:start">Yêu cầu giao lại</button></form>
+      </div>
+      {% elif finding.assignee_user_id == current_user.id and finding.status == 'reassignment_requested' %}
+      <p class="sub" style="margin-top:13px">Yêu cầu giao lại đã gửi; chờ Owner quyết định.</p>
+      {% endif %}
+
+      {% if current_role == 'owner' and finding.status == 'pending_verification' %}
+      <div class="workflow-action" style="margin-top:13px"><b>Đối chiếu bằng lượt quét lại</b><div class="sub" style="margin-top:4px">{{ verification_state.message }}</div>{% if verification_state.run %}<div class="sub" style="margin-top:5px"><a href="{{ url_for('overview', project_id=project.id, scan_detail=verification_state.run.id) }}">Mở lượt quét #{{ verification_state.run.display_number }} ↗</a></div>{% endif %}</div>
+      {% if verification_state.can_verify %}
+      <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:9px"><input type="hidden" name="status" value="fixed"><textarea name="reason" required maxlength="2000" rows="2" style="width:100%;resize:vertical" placeholder="Căn cứ Owner đã review lượt quét lại"></textarea><button class="mini-btn" style="justify-self:start">Xác minh đã sửa</button></form>
+      {% endif %}
+      <details style="margin-top:9px"><summary class="sub">Yêu cầu bổ sung bằng chứng</summary><form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:8px"><input type="hidden" name="status" value="in_progress"><textarea name="reason" required maxlength="2000" rows="2" style="width:100%;resize:vertical" placeholder="Điều cần bổ sung trước khi quét/xác minh lại"></textarea><button class="btn-danger" style="justify-self:start">Trả về đang xử lý</button></form></details>
+      {% endif %}
+      {% if current_role == 'owner' and finding.status not in ['fixed', 'ignored'] %}
+      <details style="margin-top:10px"><summary class="sub">Bỏ qua finding có lý do</summary><form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:8px"><input type="hidden" name="status" value="ignored"><textarea name="reason" required maxlength="2000" rows="2" style="width:100%;resize:vertical" placeholder="Ví dụ: false positive đã được review, ngoài phạm vi..."></textarea><button class="btn-danger" style="justify-self:start">Bỏ qua có lý do</button></form></details>
+      {% endif %}
+      {% if current_role == 'owner' and finding.status in ['fixed', 'ignored', 'reassignment_requested'] %}
+      <form method="POST" action="{{ url_for('update_status', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:7px;margin-top:10px"><input type="hidden" name="status" value="new"><textarea name="reason" required maxlength="2000" rows="2" style="width:100%;resize:vertical" placeholder="Lý do mở lại hàng chờ phân công"></textarea><button class="mini-btn" style="justify-self:start">Đưa về chờ phân công</button></form>
+      {% endif %}
     </div>
   </section>
 </div>
@@ -141,6 +172,6 @@
 
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px">
   <section class="panel"><div class="panel-head"><h2>Trao đổi xử lý</h2></div><div style="padding:16px">{% for comment in comments %}<div style="padding:9px 0;border-bottom:1px solid var(--border)"><b>{{ comment.author.name }}</b> <span class="sub">{{ comment.created_at|vn_time }}</span><div>{{ comment.content }}</div></div>{% else %}<p class="sub">Chưa có trao đổi.</p>{% endfor %}{% if current_role in ['owner','member'] %}<form method="POST" action="{{ url_for('add_finding_comment', project_id=project.id, finding_id=finding.id) }}" style="margin-top:12px"><textarea name="content" maxlength="2000" required rows="3" style="width:100%;resize:vertical" placeholder="Ghi chú cách xử lý hoặc kết quả test lại..."></textarea><button class="mini-btn" style="margin-top:7px">Lưu ghi chú</button></form>{% endif %}</div></section>
-  <section class="panel"><div class="panel-head"><h2>Lịch sử trạng thái xử lý</h2></div><div style="padding:16px">{% for log in logs %}<div style="padding:8px 0;border-bottom:1px solid var(--border)"><b>{{ finding_status_label(log.old_status) if log.old_status else '—' }}</b> → <b>{{ finding_status_label(log.new_status) }}</b><div class="sub">{{ log.changed_at|vn_time }}{% if log.note %} · {{ log.note }}{% endif %}</div></div>{% else %}<p class="sub">Chưa có lịch sử cập nhật.</p>{% endfor %}</div></section>
+  <section class="panel"><div class="panel-head"><h2>Lịch sử trạng thái xử lý</h2></div><div style="padding:16px">{% for log in logs %}<div style="padding:8px 0;border-bottom:1px solid var(--border)"><b>{{ finding_status_label(log.old_status) if log.old_status else '—' }}</b> → <b>{{ finding_status_label(log.new_status) }}</b><div class="sub">{{ log.changed_at|vn_time }}{% if log.changed_by_user %} · {{ log.changed_by_user.name }}{% endif %}{% if log.note %} · {{ log.note }}{% endif %}</div></div>{% else %}<p class="sub">Chưa có lịch sử cập nhật.</p>{% endfor %}</div></section>
 </div>
 {% endblock %}

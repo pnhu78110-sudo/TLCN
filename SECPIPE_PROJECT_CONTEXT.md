@@ -38,14 +38,15 @@ SentriAI là ứng dụng web giúp một nhóm phát triển kết nối reposi
 - Đăng nhập/đăng xuất.
 - Role hiện có: `owner`, `member`, `viewer`.
 - Kiểm tra quyền ở backend cho từng project; chặn truy cập finding thuộc project khác (IDOR/BOLA).
-- Viewer chỉ xem; Owner/Member có thể quét và cập nhật trạng thái finding.
+- Viewer chỉ xem; Owner/Member có thể chạy scan. Owner quản lý phân công, hạn giao việc, xác minh hoặc bỏ qua finding; Member chỉ nhận finding được giao, yêu cầu giao lại và gửi kết quả để xác minh.
 
 ### 3.2 Project, scan và finding
 
 - Schema cho User, Team, TeamMember, Project, ScanRun, Finding và FindingStatusLog.
 - Trang tổng quan: số lượng finding theo severity và lịch sử scan.
 - Danh sách finding theo severity; trang chi tiết có code snippet, rule, tool, lịch sử trạng thái và phần giải thích AI nếu có.
-- Có các trạng thái finding: `new`, `in_progress`, `fixed`, `ignored`.
+- Workflow finding: `new` (chưa phân công) → `assigned` (chờ nhận việc) → `in_progress` → `pending_verification` → `fixed` (Owner đã xác minh). `fixed` bắt buộc có lượt quét mới hoàn tất, cùng phạm vi/cấu hình phù hợp và không còn evidence cùng fingerprint; nếu scanner vẫn thấy fingerprint, hệ thống trả về `in_progress`. Member có thể `decline` để trả về `new` hoặc `reassignment_requested`; Owner có thể yêu cầu bổ sung bằng chứng, giao lại, hoặc `ignored` kèm lý do.
+- Tách hạn giao việc do Owner đặt (`assignment_due_at`) khỏi hạn SLA theo severity (`due_at`); giao lại không tự làm mới SLA.
 - Có logic diff giữa hai scan gần nhất: finding `new`, `unchanged`, `fixed`.
 
 ### 3.3 Pipeline scanner
@@ -59,7 +60,7 @@ SentriAI là ứng dụng web giúp một nhóm phát triển kết nối reposi
 
 ### 3.4 Thông báo nội bộ
 
-- Thông báo khi Owner giao finding cho Member trong cùng project.
+- Thông báo nội bộ cho các mốc cần hành động: giao/giao lại, nhận hoặc từ chối, yêu cầu giao lại, gửi xác minh và quyết định của Owner.
 - Không gửi tên project hoặc dữ liệu finding sang nền tảng bên thứ ba.
 - Lịch sử scan và trạng thái lỗi được xem trực tiếp trên Dashboard.
 
