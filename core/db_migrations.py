@@ -5,6 +5,8 @@ upgrade here prevents existing ``app.db`` files from silently missing columns
 when the SQLAlchemy models evolve during the project.
 """
 
+import hashlib
+
 from sqlalchemy import inspect, text
 
 
@@ -12,6 +14,47 @@ def _add_column_if_missing(connection, table_name: str, column_name: str, ddl: s
     columns = {column["name"] for column in inspect(connection).get_columns(table_name)}
     if column_name not in columns:
         connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {ddl}"))
+
+
+def _backfill_scan_display_orders(connection) -> None:
+    """Give legacy rows stable, project-local scan labels."""
+    columns = {column["name"] for column in inspect(connection).get_columns("scan_runs")}
+    order_by = "created_at ASC, id ASC" if "created_at" in columns else "id ASC"
+    rows = connection.execute(text("""
+        SELECT id, project_id, display_order
+        FROM scan_runs
+        ORDER BY project_id ASC, """ + order_by)).mappings().all()
+    used_by_project: dict[int, set[int]] = {}
+    for row in rows:
+        used = used_by_project.setdefault(row["project_id"], set())
+        try:
+            number = int(row["display_order"] or 0)
+        except (TypeError, ValueError):
+            number = 0
+        if number <= 0 or number in used:
+            number = 1
+            while number in used:
+                number += 1
+            connection.execute(text("""
+                UPDATE scan_runs SET display_order = :display_order WHERE id = :id
+            """), {"display_order": number, "id": row["id"]})
+        used.add(number)
+
+
+def _backfill_finding_evidence_hashes(connection) -> None:
+    """Give legacy persisted raw scanner records an integrity digest."""
+    rows = connection.execute(text("""
+        SELECT id, raw_output, evidence_sha256
+        FROM findings
+    """)).mappings().all()
+    for row in rows:
+        raw_output = row["raw_output"]
+        if not isinstance(raw_output, str) or not raw_output or row["evidence_sha256"]:
+            continue
+        digest = hashlib.sha256(raw_output.encode("utf-8")).hexdigest()
+        connection.execute(text("""
+            UPDATE findings SET evidence_sha256 = :digest WHERE id = :id
+        """), {"digest": digest, "id": row["id"]})
 
 
 def migrate_schema(engine) -> None:
@@ -26,6 +69,7 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "email_verification_otps", "purpose",
                                    "purpose VARCHAR(30) NOT NULL DEFAULT 'verify_email'")
         if "scan_runs" in tables:
+            _add_column_if_missing(connection, "scan_runs", "display_order", "display_order INTEGER")
             _add_column_if_missing(connection, "scan_runs", "repository_generation",
                                    "repository_generation INTEGER NOT NULL DEFAULT 1")
             _add_column_if_missing(connection, "scan_runs", "code_scan_include_paths", "code_scan_include_paths TEXT")
@@ -61,6 +105,7 @@ def migrate_schema(engine) -> None:
                                    "error_message TEXT")
             _add_column_if_missing(connection, "scan_runs", "github_delivery_id",
                                    "github_delivery_id VARCHAR(100)")
+            _backfill_scan_display_orders(connection)
         if "dast_endpoint_inventory" in tables:
             # Guard inventory columns for older development databases.
             _add_column_if_missing(connection, "dast_endpoint_inventory", "source_site_tree",
@@ -102,6 +147,7 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "projects", "dast_auth_header_name", "dast_auth_header_name VARCHAR(100) DEFAULT 'Authorization'")
             _add_column_if_missing(connection, "projects", "dast_auth_header_prefix", "dast_auth_header_prefix VARCHAR(100) DEFAULT 'Bearer '")
         if "findings" in tables:
+            _add_column_if_missing(connection, "findings", "evidence_sha256", "evidence_sha256 VARCHAR(64)")
             _add_column_if_missing(connection, "findings", "occurrence_state", "occurrence_state VARCHAR(20) NOT NULL DEFAULT 'new'")
             _add_column_if_missing(connection, "findings", "assignee_user_id", "assignee_user_id INTEGER")
             _add_column_if_missing(connection, "findings", "assignment_due_at", "assignment_due_at DATETIME")
@@ -115,6 +161,7 @@ def migrate_schema(engine) -> None:
                           THEN CAST(json_extract(raw_output, '$.alert.riskcode') AS TEXT) = '0'
                           ELSE 0 END
                 """))
+            _backfill_finding_evidence_hashes(connection)
         if "ai_explanation_versions" in tables:
             _add_column_if_missing(connection, "ai_explanation_versions", "input_hash",
                                    "input_hash VARCHAR(64)")
@@ -128,3 +175,5 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "ai_explanation_versions", "citation_checked", "citation_checked INTEGER")
             _add_column_if_missing(connection, "ai_explanation_versions", "citation_verified", "citation_verified INTEGER")
             _add_column_if_missing(connection, "ai_explanation_versions", "citation_ids", "citation_ids VARCHAR(200)")
+        if "ai_chat_messages" in tables:
+            _add_column_if_missing(connection, "ai_chat_messages", "source_kind", "source_kind VARCHAR(40)")

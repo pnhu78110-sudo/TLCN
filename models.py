@@ -252,6 +252,8 @@ class ScanRun(Base):
 
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
+    # Human-facing, project-local label. It is separate from the database ID.
+    display_order = Column(Integer, nullable=True)
     # Isolates inventory after a repository change.
     repository_generation = Column(Integer, nullable=False, default=1, index=True)
 
@@ -307,7 +309,8 @@ class ScanRun(Base):
         session = object_session(self)
         numbers = (session.info.get(("project_scan_numbers", self.project_id), {})
                    if session is not None else {})
-        return numbers.get(self.id) or getattr(self, "_display_number", None) or self.id
+        return (self.display_order or numbers.get(self.id)
+                or getattr(self, "_display_number", None) or self.id)
 
     def display_number_for(self, scan_run_id):
         """Format a related scan ID using this run's project-local mapping."""
@@ -357,6 +360,8 @@ class Finding(Base):
 
     # Raw tool output for evidence and AI context.
     raw_output = Column(Text, nullable=True)
+    # SHA-256 of the raw scanner record at persistence time.
+    evidence_sha256 = Column(String(64), nullable=True)
 
     # Nearby source from the scanned repository.
     code_snippet = Column(Text, nullable=True)
@@ -492,6 +497,8 @@ class AIChatMessage(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     role = Column(String(20), nullable=False)  # user | assistant
     content = Column(Text, nullable=False)
+    # Provenance label for assistant replies; it does not prove factual correctness.
+    source_kind = Column(String(40), nullable=True)
     created_at = Column(DateTime, default=utcnow, index=True)
 
 

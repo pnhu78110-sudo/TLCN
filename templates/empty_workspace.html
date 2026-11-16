@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tổng quan · SentriAI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    :root{--bg:#f4f7fb;--surface:#fff;--line:#e5eaf2;--text:#172033;--muted:#748096;--blue:#1677e8;--violet:#7657e8;--shadow:0 10px 35px rgba(31,56,93,.07)}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px 'Be Vietnam Pro',Arial,sans-serif}.topbar{min-height:78px;padding:14px 38px;border-bottom:1px solid var(--line);background:#fff;display:flex;align-items:center;justify-content:space-between}.brand{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:800;letter-spacing:-1px}.mark{width:26px;height:29px;display:grid;place-items:center;background:linear-gradient(145deg,#1677e8,#7456de);clip-path:polygon(50% 0,92% 15%,86% 66%,50% 100%,14% 66%,8% 15%);color:#fff;font:800 15px Arial}.actions{display:flex;align-items:center;gap:14px}.create{color:var(--blue);font-size:12px;font-weight:800;text-decoration:none}.user{color:var(--muted);font-size:12px}.logout{border:0;background:transparent;color:var(--blue);font:700 12px 'Be Vietnam Pro';cursor:pointer}.main{max-width:1400px;margin:0 auto;padding:36px 38px}.eyebrow{color:var(--blue);font:10px 'JetBrains Mono',monospace;letter-spacing:.1em}.heading{margin:7px 0 28px;font-size:28px;letter-spacing:-1.2px}.stats{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:14px}.stat{min-height:112px;padding:17px 18px;border:1px solid var(--line);border-radius:11px;background:var(--surface);box-shadow:var(--shadow)}.stat strong{display:block;margin-bottom:5px;color:var(--blue);font:600 26px 'JetBrains Mono',monospace}.stat span{color:var(--muted);font-size:11px;font-weight:700}.empty{min-height:285px;display:grid;place-items:center;margin-top:20px;border:1px dashed #cfd9e8;border-radius:11px;background:rgba(255,255,255,.58);color:var(--muted);text-align:center}.empty .symbol{display:block;margin-bottom:12px;color:#9ebce1;font-size:30px}.empty p{margin:0;font-size:13px}@media(max-width:700px){.topbar{padding:14px 18px}.main{padding:26px 18px}.stats{grid-template-columns:1fr 1fr}.user{display:none}}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark">✓</span>SentriAI</div>
+    <div class="actions"><a class="create" href="{{ url_for('create_project') }}">Tạo dự án</a><span class="user">{{ current_user.name }}</span><form method="POST" action="{{ url_for('logout') }}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><button class="logout" type="submit">Đăng xuất</button></form></div>
+  </header>
+  <main class="main">
+    <div class="eyebrow">SENTRIAI · SECURITY WORKSPACE</div>
+    <h1 class="heading">Tổng quan</h1>
+    <section class="stats" aria-label="Tổng quan rủi ro">
+      <div class="stat"><strong>0</strong><span>Critical</span></div>
+      <div class="stat"><strong>0</strong><span>High</span></div>
+      <div class="stat"><strong>0</strong><span>Medium</span></div>
+      <div class="stat"><strong>0</strong><span>Low</span></div>
+    </section>
+    <section class="empty"><div><span class="symbol">◌</span><p>Chưa có dữ liệu quét.</p></div></section>
+  </main>
+</body>
+</html>

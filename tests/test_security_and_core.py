@@ -11,6 +11,8 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -30,17 +32,18 @@ from app import (app, SessionLocal, assign_project_scan_numbers, build_project_r
                  _reject_transient_dast_auth_url, _ai_dast_context,
                  _local_runtime_setup_answer, _public_runtime_setup_answer, _manual_fixed_reappearance,
                  _dast_origin_aggregation, _reserve_gemini_request, _dispatch_next_queued_code_scan,
-                 verify_github_signature)  # noqa: E402
+                 _queue_scan, _next_project_scan_display_order, verify_github_signature)  # noqa: E402
 from services.ai_service import chat_prompt, compact_assistant_reply, generate_gemini_text  # noqa: E402
 from services.ai_service import (finding_evidence_pack, generate_grounded_finding_analysis,
                         generate_grounded_remediation, grounded_remediation_prompt,
                         redact_sensitive_text, remediation_request_bundle, scanner_guidance,
                         validate_evidence_citations)  # noqa: E402
 from scanning.diff_logic import apply_diff_to_status, diff_latest_two_runs  # noqa: E402
+from dast.dast_coverage import compare_dast_profiles  # noqa: E402
 from core.db_migrations import migrate_schema  # noqa: E402
 from models import (AIChatMessage, AIExplanationVersion, AIUsageEvent, AuditLog, Base, DastEndpointInventory, Finding, FindingComment,
                     FindingStatusLog, Notification, PendingCodeChange, Project, ScanRun, ScanToolRun, Team, TeamMember, User)  # noqa: E402
-from core.auth import hash_password  # noqa: E402
+from core.auth import hash_password, password_policy_error  # noqa: E402
 from scanning.pipeline import (  # noqa: E402
     _find_dependency_line, _get_api_auth_header, _redact_scan_diagnostic, _write_client_spider_plan, ScanStopped,
     _scan_stop_check, _run_interruptible,
@@ -54,6 +57,7 @@ from core.security import (MemoryRateLimiter, environment_is_production, rate_li
                            validate_production_secret, trusted_proxy_hops)  # noqa: E402
 from core.secrets_store import decrypt_secret, encrypt_secret  # noqa: E402
 from repository.push_changes import parse_selected_paths, summarize_push_payload  # noqa: E402
+from routes.collaboration_routes import _assignment_due_from_form  # noqa: E402
 
 
 def csrf_from(response):
@@ -72,11 +76,11 @@ def session_csrf(client):
 def test_extracted_route_modules_keep_public_endpoint_names():
     endpoints = {rule.endpoint for rule in app.url_map.iter_rules()}
     expected = {
-        "overview", "dast_inventory", "findings_list", "finding_detail",
-        "index", "login", "register", "verify_email", "resend_verification_email",
+        "overview", "dast_inventory", "findings_list", "finding_detail", "finding_evidence_receipt",
+        "index", "empty_workspace", "login", "register", "verify_email", "resend_verification_email",
         "forgot_password", "reset_password", "resend_password_reset_otp", "logout",
         "team_detail", "add_team_member", "update_team_member_role",
-        "transfer_team_owner", "remove_team_member", "create_project", "project_settings",
+        "transfer_team_owner", "remove_team_member", "create_project", "project_settings", "delete_project",
         "project_reports", "export_project_report_markdown", "export_project_report_pdf",
         "github_webhook", "scan_now", "scan_confirmed_push_change", "scan_dast_now", "check_project_dast_readiness",
         "configure_dast",
@@ -106,6 +110,168 @@ def test_templates_only_reference_registered_literal_endpoints():
     }
     missing = {template: names for template, names in missing.items() if names}
     assert not missing, f"Template references missing endpoints: {missing}"
+
+
+@pytest.mark.parametrize(("password", "message"), [
+    ("Aa1!short", "từ 12 đến 256"),
+    ("SENTRIAI2026!", "chữ thường"),
+    ("sentriai2026!", "chữ hoa"),
+    ("SentriAIpolicy!", "chữ số"),
+    ("SentriAI2026", "ký hiệu đặc biệt"),
+    ("Aa1!" + "x" * 253, "từ 12 đến 256"),
+])
+def test_password_policy_rejects_each_missing_requirement(password, message):
+    assert message in (password_policy_error(password) or "")
+
+
+def test_password_policy_accepts_a_strong_password():
+    assert password_policy_error("SentriAI!2026") is None
+
+
+def test_password_forms_show_live_requirements_without_relying_on_submission():
+    with app.test_request_context("/"):
+        register = app.jinja_env.get_template("register.html").render()
+        reset = app.jinja_env.get_template("reset_password.html").render(email="test@example.test")
+    for page in (register, reset):
+        assert "data-password-policy" in page
+        assert "data-password-feedback" in page
+        assert "password-policy.js" in page
+        assert 'minlength="12"' in page and 'maxlength="256"' in page
+
+
+def test_authenticated_user_without_project_sees_an_empty_workspace():
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    user = User(
+        name="No Project User", email="no.project@example.test",
+        password_hash=hash_password("Existing-pass-123"), is_email_verified=1,
+    )
+    db.add(user)
+    db.commit()
+    SessionLocal.remove()
+
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "no.project@example.test", "password": "Existing-pass-123", "_csrf_token": token,
+    }).status_code == 302
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["Location"].endswith("/workspace")
+    page = client.get("/workspace")
+    assert page.status_code == 200
+    body = page.get_data(as_text=True)
+    assert "Chưa có dữ liệu quét." in body
+    assert "Git repository URL" not in body
+
+
+def test_owner_can_delete_an_inactive_project_with_its_project_data():
+    """The destructive action must not leave direct project foreign keys behind."""
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    owner = User(
+        name="Delete Project Owner", email="delete.project.owner@example.test",
+        password_hash=hash_password("Delete-project-123!"), is_email_verified=1,
+    )
+    team = Team(name="Delete Project Team")
+    db.add_all([owner, team])
+    db.flush()
+    db.add(TeamMember(team_id=team.id, user_id=owner.id, role="owner"))
+    project = Project(team_id=team.id, name="Remove Me", repo_url="https://example.test/remove-me")
+    db.add(project)
+    db.flush()
+    run = ScanRun(
+        project_id=project.id, repository_generation=project.repository_generation,
+        scan_scope="code", status="completed",
+    )
+    db.add(run)
+    db.flush()
+    finding = Finding(
+        scan_run_id=run.id, tool="semgrep", severity="medium", title="Delete project finding",
+        fingerprint="delete-project-finding", raw_output=json.dumps({"severity": "WARNING"}),
+    )
+    db.add(finding)
+    db.flush()
+    db.add_all([
+        DastEndpointInventory(project_id=project.id, repository_generation=1, path="/health"),
+        Notification(user_id=owner.id, project_id=project.id, finding_id=finding.id, message="Delete me"),
+        AIChatMessage(project_id=project.id, user_id=owner.id, role="user", content="Delete me"),
+        AIUsageEvent(project_id=project.id, user_id=owner.id, action="assistant_chat"),
+        AuditLog(team_id=team.id, project_id=project.id, actor_user_id=owner.id, action="project.created"),
+    ])
+    db.commit()
+    project_id = project.id
+    team_id = team.id
+    SessionLocal.remove()
+
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "delete.project.owner@example.test",
+        "password": "Delete-project-123!",
+        "_csrf_token": token,
+    }).status_code == 302
+    token = session_csrf(client)
+    response = client.post(
+        f"/project/{project_id}/delete", data={"_csrf_token": token}, follow_redirects=False,
+    )
+    assert response.status_code == 302
+
+    db = SessionLocal()
+    assert db.get(Project, project_id) is None
+    assert not db.query(ScanRun).filter_by(project_id=project_id).count()
+    assert not db.query(DastEndpointInventory).filter_by(project_id=project_id).count()
+    assert not db.query(Notification).filter_by(project_id=project_id).count()
+    assert not db.query(AIChatMessage).filter_by(project_id=project_id).count()
+    assert not db.query(AIUsageEvent).filter_by(project_id=project_id).count()
+    assert not db.query(AuditLog).filter_by(project_id=project_id).count()
+    assert db.query(AuditLog).filter_by(team_id=team_id, action="project.deleted").count() == 1
+    SessionLocal.remove()
+
+
+def test_owner_cannot_delete_project_while_a_scan_is_active():
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    owner = User(
+        name="Active Delete Owner", email="active.delete.owner@example.test",
+        password_hash=hash_password("Active-delete-123!"), is_email_verified=1,
+    )
+    team = Team(name="Active Delete Team")
+    db.add_all([owner, team])
+    db.flush()
+    db.add(TeamMember(team_id=team.id, user_id=owner.id, role="owner"))
+    project = Project(team_id=team.id, name="Active Scan", repo_url="https://example.test/active-delete")
+    db.add(project)
+    db.flush()
+    db.add(ScanRun(project_id=project.id, scan_scope="dast", scan_profile="baseline", status="running"))
+    db.commit()
+    project_id = project.id
+    SessionLocal.remove()
+
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "active.delete.owner@example.test",
+        "password": "Active-delete-123!",
+        "_csrf_token": token,
+    }).status_code == 302
+    token = session_csrf(client)
+    response = client.post(
+        f"/project/{project_id}/delete", data={"_csrf_token": token}, follow_redirects=True,
+    )
+    assert "Không thể xóa dự án khi còn lượt quét đang chạy." in response.get_data(as_text=True)
+    db = SessionLocal()
+    assert db.get(Project, project_id) is not None
+    SessionLocal.remove()
+
+
+def test_assignment_due_date_defaults_to_end_of_day_and_accepts_optional_time():
+    vietnam = ZoneInfo("Asia/Ho_Chi_Minh")
+    date_value = (datetime.now(vietnam) + timedelta(days=2)).date().isoformat()
+    end_of_day = _assignment_due_from_form(date_value)
+    custom_time = _assignment_due_from_form(date_value, "09:30")
+    assert end_of_day.replace(tzinfo=timezone.utc).astimezone(vietnam).strftime("%H:%M") == "23:59"
+    assert custom_time.replace(tzinfo=timezone.utc).astimezone(vietnam).strftime("%H:%M") == "09:30"
 
 
 def test_owner_navigation_and_report_exports_share_the_live_data_flow():
@@ -163,6 +329,118 @@ def test_owner_navigation_and_report_exports_share_the_live_data_flow():
     assert selected_pdf.data.startswith(b"%PDF")
 
 
+def test_saving_sla_settings_recalculates_open_finding_deadlines():
+    """Changing an SLA must not leave an open finding on its former deadline."""
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    owner = User(
+        name="SLA Owner", email="sla.owner@example.test",
+        password_hash=hash_password("owner-pass"), is_email_verified=1,
+    )
+    team = Team(name="SLA Team")
+    db.add_all([owner, team])
+    db.flush()
+    db.add(TeamMember(team_id=team.id, user_id=owner.id, role="owner"))
+    project = Project(
+        team_id=team.id, name="SLA Project", repo_url="https://example.test/sla",
+        sla_critical_hours=24, sla_high_hours=24, sla_medium_hours=24,
+    )
+    db.add(project)
+    db.flush()
+    detected_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    run = ScanRun(
+        project_id=project.id, repository_generation=project.repository_generation,
+        scan_scope="code", status="completed", created_at=detected_at,
+    )
+    db.add(run)
+    db.flush()
+    findings = [
+        Finding(
+            scan_run_id=run.id, tool="semgrep", severity=severity,
+            title=f"SLA refresh {severity}", fingerprint=f"sla-refresh-{severity}",
+            raw_output=json.dumps({"severity": severity.upper()}),
+            created_at=detected_at,
+            due_at=(detected_at + timedelta(hours=24)) if severity != "low" else None,
+        )
+        for severity in ("critical", "high", "medium", "low")
+    ]
+    db.add_all(findings)
+    db.commit()
+    project_id = project.id
+    finding_ids = {finding.severity: finding.id for finding in findings}
+    SessionLocal.remove()
+
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "sla.owner@example.test", "password": "owner-pass", "_csrf_token": token,
+    }).status_code == 302
+    token = session_csrf(client)
+    response = client.post(f"/project/{project_id}/settings", data={
+        "name": "SLA Project",
+        "repo_url": "https://example.test/sla",
+        "sla_critical_hours": "200",
+        "sla_high_hours": "400",
+        "sla_medium_hours": "800",
+        "block_release_severity": "critical",
+        "code_scan_include_paths": "",
+        "code_scan_exclude_paths": "",
+        "_csrf_token": token,
+    })
+    assert response.status_code == 302
+
+    db = SessionLocal()
+    for severity, hours in {"critical": 200, "high": 400, "medium": 800}.items():
+        refreshed = db.get(Finding, finding_ids[severity])
+        expected_due = detected_at + timedelta(hours=hours)
+        actual_due = refreshed.due_at.replace(tzinfo=timezone.utc)
+        assert abs((actual_due - expected_due).total_seconds()) < 1
+        assert actual_due > datetime.now(timezone.utc)
+    assert db.get(Finding, finding_ids["low"]).due_at is None
+    SessionLocal.remove()
+
+
+def test_new_team_collaborator_is_added_as_verified_member_by_default():
+    """Adding a teammate must grant the collaboration role, not read-only access."""
+    rate_limiter._events.clear()
+    db = SessionLocal()
+    owner = User(
+        name="Team Owner", email="team.owner@example.test",
+        password_hash=hash_password("owner-pass"), is_email_verified=1,
+    )
+    collaborator = User(
+        name="Team Collaborator", email="team.collaborator@example.test",
+        password_hash=hash_password("member-pass"), is_email_verified=1,
+    )
+    team = Team(name="Collaboration Team")
+    db.add_all([owner, collaborator, team])
+    db.flush()
+    db.add(TeamMember(team_id=team.id, user_id=owner.id, role="owner"))
+    db.add(Project(team_id=team.id, name="Collaboration Project", repo_url="https://example.test/team"))
+    db.commit()
+    team_id, collaborator_id = team.id, collaborator.id
+    SessionLocal.remove()
+
+    client = app.test_client()
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "team.owner@example.test", "password": "owner-pass", "_csrf_token": token,
+    }).status_code == 302
+    token = session_csrf(client)
+    response = client.post(f"/team/{team_id}/members", data={
+        "email": "team.collaborator@example.test",
+        # A crafted request cannot add someone as a read-only collaborator.
+        "role": "viewer",
+        "_csrf_token": token,
+    })
+    assert response.status_code == 302
+
+    db = SessionLocal()
+    membership = db.query(TeamMember).filter_by(team_id=team_id, user_id=collaborator_id).one()
+    assert membership.role == "member"
+    SessionLocal.remove()
+
+
 def test_assignment_requires_acceptance_then_owner_verification():
     """A finding cannot become fixed before assignee evidence and owner review."""
     rate_limiter._events.clear()
@@ -208,7 +486,7 @@ def test_assignment_requires_acceptance_then_owner_verification():
         "email": "workflow.owner@example.test", "password": "owner-pass", "_csrf_token": owner_token,
     }).status_code == 302
     owner_token = session_csrf(owner_client)
-    due_value = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M")
+    due_value = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
     assigned = owner_client.post(
         f"/project/{project_id}/findings/{finding_id}/assign",
         data={"assignee_user_id": member_id, "assignment_due_at": due_value,
@@ -476,7 +754,7 @@ def test_dast_inventory_page_shows_only_the_current_project_repository_generatio
         assert "/other-repository" not in body
         assert "ZAP request" in body
         assert "Đã ZAP quan sát" in body
-        assert "Tất cả độ phủ" in body
+        assert "Tất cả trạng thái ZAP" in body
     finally:
         db.delete(current); db.delete(stale); db.commit(); db.close()
 
@@ -727,6 +1005,28 @@ def test_scan_display_number_starts_at_one_for_each_project():
     assert second_run.display_number == 1
 
 
+def test_scan_display_number_reuses_a_deleted_slot_without_rewriting_history():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    project = Project(team=Team(name="Team"), name="Project", repo_url="https://github.com/example/repo")
+    session.add(project); session.commit()
+
+    first = _queue_scan(session, project.id, None, "manual")
+    second = _queue_scan(session, project.id, None, "manual")
+    third = _queue_scan(session, project.id, None, "manual")
+    assert [first.display_order, second.display_order, third.display_order] == [1, 2, 3]
+
+    session.delete(second); session.commit()
+    assert _next_project_scan_display_order(session, project.id) == 2
+    replacement = _queue_scan(session, project.id, None, "manual")
+    assert replacement.display_order == 2
+    numbers = assign_project_scan_numbers(session, project.id)
+    assert numbers[first.id] == 1
+    assert numbers[third.id] == 3
+    assert numbers[replacement.id] == 2
+
+
 def test_overview_template_compiles_after_dast_update():
     assert app.jinja_env.get_template("overview.html") is not None
 
@@ -769,17 +1069,12 @@ def test_overview_renders_new_inventory_and_openapi_evidence():
         assert '<div class="l">Critical</div>' in body
         assert "Chưa xác định" in body
         body = client.get(f"/project/1?scan_detail={run.id}").get_data(as_text=True)
-        assert "Đối chiếu 3 ứng viên route" in body
-        assert body.count('data-table-state="missing"') == 1
-        assert body.count('data-table-state="seen"') == 1
-        assert body.count('data-table-state="uncertain"') == 1
-        assert "Danh sách route từ code bị giới hạn" in body
-        assert "không xét origin" in body
-        assert "data-table-filter" in body
+        assert "Đối chiếu route tĩnh" not in body
+        assert "3 route trích từ Code Scan" not in body
+        assert "Yêu cầu đã ghi nhận" in body
+        assert "ALERT THÔ TỪ ZAP" in body
+        assert "Quy tắc gộp alert ZAP thành finding" in body
         assert "ZAP báo job đã kết thúc" in body
-        assert "Ưu tiên xem" in body
-        assert "nhận HTTP 401 thay vì 200" in body
-        assert "Chưa thể xác định là đăng nhập thất bại hay phiên không được gửi đúng" in body
         code_body = client.get(f"/project/1?scan_detail={code.id}").get_data(as_text=True)
         assert "Kiểm kê 3 file" in code_body
         assert 'data-inventory-tool="bandit"' in code_body
@@ -790,7 +1085,6 @@ def test_overview_renders_new_inventory_and_openapi_evidence():
         assert 'data-inventory-osv-scanner="unknown"' in code_body
         assert 'data-inventory-bandit="not_scanned" data-inventory-semgrep="not_scanned" data-inventory-osv-scanner="recorded"' in code_body
         assert 'data-inventory-bandit="error" data-inventory-semgrep="unknown"' in code_body
-        assert "File cần kiểm tra thêm" in code_body
         assert "Chi tiết từ bandit:" in code_body
         assert "syntax error &lt;parser&gt;" in code_body
         assert "Không có chi tiết lỗi được lưu cho lượt quét này." in code_body
@@ -814,11 +1108,8 @@ def test_overview_renders_new_inventory_and_openapi_evidence():
         assert "TỔNG FILE REPO BAN ĐẦU" in code_body
         assert "<strong>4</strong>" in code_body
         assert "Số ban đầu và số sau quét được đếm ở hai thời điểm" in code_body
-        assert "OSV có phạm vi riêng" in code_body
-        unresolved = code_body.split('data-inventory-mode="unrecorded"', 1)[1].split('PHẠM VI SAST', 1)[0]
-        assert "src/app.py" in unresolved
-        assert "node_modules/dep.py" not in unresolved and "other.py" not in unresolved
-        excluded = code_body.split('PHẠM VI SAST', 1)[1]
+        assert 'data-inventory-mode="unrecorded"' not in code_body
+        excluded = code_body.split('NGOÀI PHẠM VI', 1)[1]
         assert "node_modules/dep.py" in excluded and "other.py" in excluded
         assert "Trùng thư mục loại trừ: node_modules" in excluded
     finally:
@@ -839,6 +1130,11 @@ def test_overview_compares_completed_dast_and_separates_information():
     common = dict(project_id=1, trigger="manual", status="completed", scan_scope="dast", scan_profile="active",
                   dast_scan_preset="fast", dast_target_type="auto", dast_target_snapshot="https://repro.example")
     before = ScanRun(**common, created_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    baseline = ScanRun(
+        project_id=1, trigger="manual", status="completed", scan_scope="dast", scan_profile="baseline",
+        dast_scan_preset="fast", dast_target_type="auto", dast_target_snapshot="https://repro.example",
+        created_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+    )
     after = ScanRun(**common, created_at=datetime.now(timezone.utc), dast_discovery_json=json.dumps({
         "total": 0, "urls": [], "truncated": False,
         "scan_metadata": {"zap_version": "2.16.1", "image": "zap:stable", "profile": "active",
@@ -847,26 +1143,103 @@ def test_overview_compares_completed_dast_and_separates_information():
                           "automation_jobs": ["activeScan"], "active_settings": None}}))
     before.findings = [Finding(tool="zap", severity="medium", status="new", title="Security alert", fingerprint="shared",
                                raw_output=json.dumps({"alert": {"riskcode": "2"}}))]
+    baseline.findings = [Finding(tool="zap", severity="medium", status="new", title="Security alert", fingerprint="shared",
+                                 raw_output=json.dumps({"alert": {"riskcode": "2"}}))]
     after.findings = [Finding(tool="zap", severity="medium", status="new", title="Security alert", fingerprint="shared",
                               raw_output=json.dumps({"alert": {"riskcode": "2"}})),
                       Finding(tool="zap", severity="informational", status="new", title="Info alert", fingerprint="info",
                               raw_output=json.dumps({"alert": {"riskcode": "0"}}))]
-    db.add_all([before, after]); db.commit()
+    db.add_all([before, baseline, after]); db.commit()
     try:
+        before_display_number = assign_project_scan_numbers(db, 1)[before.id]
         body = client.get("/project/1").get_data(as_text=True)
         assert "1 rủi ro bảo mật · 1 thông tin" in body
         assert "Thông tin đối chiếu cấu hình ZAP" not in body
         body = client.get(f"/project/1?scan_detail={after.id}").get_data(as_text=True)
-        assert f"So finding với lượt #{before.id}: 1 trùng · +1 / -0" in body
+        assert f"Thay đổi so với lượt #{before_display_number} cùng profile" in body
+        assert "So sánh Baseline" in body
         assert "<td>Info alert</td><td>informational</td>" in body
+        assert f"/project/1/findings/{after.findings[1].id}" in body
         assert "Phiên bản ZAP từ báo cáo: 2.16.1" in body
         assert "không có nghĩa là đã sửa" in body
         assert "Chưa lưu mức hoàn thành theo từng rule/request" in body
         finding_body = client.get(f"/project/1/findings?scope=dast&run_id={after.id}").get_data(as_text=True)
-        assert "CĂN CỨ MỨC ĐỘ" in finding_body
-        assert "Dựa trên riskcode của ZAP" in finding_body
+        assert "CĂN CỨ MỨC ĐỘ" not in finding_body
+        assert "ĐỐI CHIẾU" not in finding_body
+        detail_body = client.get(
+            f"/project/1/findings/{after.findings[0].id}"
+        ).get_data(as_text=True)
+        assert "Cách xác định" in detail_body
+        assert "alert.riskcode = 2" in detail_body
+        assert "2 → Medium" in detail_body
     finally:
-        db.delete(after); db.delete(before); db.commit(); db.close()
+        db.delete(after); db.delete(baseline); db.delete(before); db.commit(); db.close()
+
+
+def test_dashboard_dast_new_count_uses_only_the_latest_compatible_stream():
+    """An older Baseline discovery must not look new after a later Active scan."""
+    client = app.test_client()
+    client.get("/")
+    token = session_csrf(client)
+    client.post("/login", data={"email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token})
+    db = SessionLocal()
+    project = db.get(Project, 1)
+    original_target = project.dast_target_url
+    target = "https://strict-diff.example"
+    now = datetime.now(timezone.utc) + timedelta(hours=1)
+    common = dict(
+        project_id=project.id, repository_generation=project.repository_generation,
+        trigger="manual", status="completed", scan_scope="dast",
+        dast_scan_preset="balanced", dast_target_type="auto", dast_web_discovery="traditional",
+        dast_target_snapshot=target,
+        dast_preflight_json=json.dumps({"auth_mode": "none", "auth_status": "not_required", "auth_verify_url": ""}),
+    )
+    baseline_before = ScanRun(**common, scan_profile="baseline", created_at=now)
+    baseline_after = ScanRun(**common, scan_profile="baseline", created_at=now + timedelta(minutes=1))
+    active_before = ScanRun(**common, scan_profile="active", created_at=now + timedelta(minutes=2))
+    active_after = ScanRun(**common, scan_profile="active", created_at=now + timedelta(minutes=3))
+    db.add_all([baseline_before, baseline_after, active_before, active_after])
+    db.flush()
+
+    def zap_finding(run, fingerprint, title):
+        return Finding(
+            scan_run_id=run.id, tool="zap", severity="medium", status="new",
+            fingerprint=fingerprint, title=title, file_path=f"{target}/endpoint",
+            raw_output=json.dumps({"alert": {"riskcode": "2"}}),
+        )
+
+    db.add_all([
+        zap_finding(baseline_before, "shared", "Shared alert"),
+        zap_finding(baseline_after, "shared", "Shared alert"),
+        zap_finding(baseline_after, "baseline-only", "Baseline-only older alert"),
+        zap_finding(active_before, "shared", "Shared alert"),
+        zap_finding(active_after, "shared", "Shared alert"),
+        zap_finding(active_after, "active-new", "Active latest alert"),
+    ])
+    project.dast_target_url = target
+    db.commit()
+    try:
+        body = client.get("/project/1").get_data(as_text=True)
+        card = re.search(r"PHÁT HIỆN THÊM · LƯỢT MỚI NHẤT.*?Xem finding phát hiện thêm", body, re.S)
+        assert card
+        assert re.search(r"</span>\s*1</strong>", card.group(0))
+        assert "RỦI RO MỚI · ALL SCANS" not in body
+
+        changed = client.get("/project/1/findings?scope=all&change=new").get_data(as_text=True)
+        assert "Active latest alert" in changed
+        assert "Baseline-only older alert" not in changed
+        assert "Mới phát hiện trên target" not in changed
+    finally:
+        db.query(Finding).filter(Finding.scan_run_id.in_([
+            baseline_before.id, baseline_after.id, active_before.id, active_after.id,
+        ])).delete(synchronize_session=False)
+        db.query(ScanRun).filter(ScanRun.id.in_([
+            baseline_before.id, baseline_after.id, active_before.id, active_after.id,
+        ])).delete(synchronize_session=False)
+        project = db.get(Project, 1)
+        project.dast_target_url = original_target
+        db.commit()
+        db.close()
 
 
 def test_dast_scope_keeps_only_web_and_openapi_targets():
@@ -1106,7 +1479,11 @@ def test_gemini_quota_is_shared_by_chat_finding_and_remediation(monkeypatch):
 
 def test_assistant_history_redacts_accidentally_pasted_password(monkeypatch):
     monkeypatch.setattr("app.rate_limiter", MemoryRateLimiter())
-    monkeypatch.setattr("app.generate_gemini_text", lambda _prompt: "Trả lời có căn cứ.")
+    prompts = []
+    monkeypatch.setattr(
+        "app.generate_gemini_text",
+        lambda prompt: prompts.append(prompt) or "Trả lời có căn cứ.",
+    )
     client = app.test_client()
     client.get("/")
     token = session_csrf(client)
@@ -1118,14 +1495,86 @@ def test_assistant_history_redacts_accidentally_pasted_password(monkeypatch):
         headers={"X-CSRF-Token": token},
     )
     assert response.status_code == 200
+    assert response.get_json()["source"] == "gemini_project_context"
+    follow_up = client.post(
+        "/project/1/assistant/chat",
+        json={"message": "Hãy nói tiếp theo ngữ cảnh câu hỏi trước."},
+        headers={"X-CSRF-Token": token},
+    )
+    assert follow_up.status_code == 200
+    assert "[REDACTED]" in prompts[-1]
+    assert "Lịch sử chỉ giúp hiểu câu hỏi tiếp theo" in prompts[-1]
     db = SessionLocal()
     try:
         saved = (db.query(AIChatMessage).filter_by(project_id=1, role="user")
+                 .filter(AIChatMessage.content.contains("[REDACTED]"))
                  .order_by(AIChatMessage.created_at.desc()).first())
         assert "not-for-history" not in saved.content
         assert "[REDACTED]" in saved.content
+        assistant_message = (db.query(AIChatMessage).filter_by(project_id=1, role="assistant")
+                             .order_by(AIChatMessage.created_at.desc()).first())
+        assert assistant_message.source_kind == "gemini_project_context"
+        history = client.get("/project/1/assistant/history").get_json()
+        assert history["messages"][-1]["source"] == "gemini_project_context"
     finally:
         db.close()
+
+
+def test_ai_chat_migration_adds_source_kind_to_existing_database():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("""CREATE TABLE ai_chat_messages (
+            id INTEGER PRIMARY KEY, project_id INTEGER, user_id INTEGER,
+            role VARCHAR(20), content TEXT
+        )"""))
+    migrate_schema(engine)
+    with engine.connect() as connection:
+        columns = {row[1] for row in connection.execute(text("PRAGMA table_info(ai_chat_messages)"))}
+    assert "source_kind" in columns
+
+
+def test_scan_run_migration_adds_and_backfills_display_order():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.execute(text("""CREATE TABLE scan_runs (
+            id INTEGER PRIMARY KEY, project_id INTEGER, created_at DATETIME
+        )"""))
+        connection.execute(text("""INSERT INTO scan_runs (id, project_id, created_at)
+            VALUES (10, 1, '2026-01-01'), (11, 2, '2026-01-01'), (12, 1, '2026-01-02')"""))
+    migrate_schema(engine)
+    with engine.connect() as connection:
+        rows = connection.execute(text("""
+            SELECT id, display_order FROM scan_runs ORDER BY id
+        """)).all()
+    assert rows == [(10, 1), (11, 1), (12, 2)]
+
+
+def test_ai_trust_and_finding_admission_criteria_are_visible():
+    client = app.test_client()
+    client.get("/")
+    token = session_csrf(client)
+    assert client.post("/login", data={
+        "email": "ddung@student.edu.vn", "password": "demo1234", "_csrf_token": token,
+    }).status_code == 302
+    assistant_page = client.get("/project/1/assistant")
+    assert assistant_page.status_code == 200
+    assistant_body = assistant_page.get_data(as_text=True)
+    assert "data-ai-trust" in assistant_body
+    assert "Nguồn trả lời và cách kiểm chứng" in assistant_body
+    assert "gemini-2.5-flash" in assistant_body
+    assert "Google không công bố đầy đủ tập dữ liệu huấn luyện" in assistant_body
+    assert "OWASP Top 10" in assistant_body
+    assert "MITRE CWE" in assistant_body
+    assert "OSV" in assistant_body
+    assert "Ngữ cảnh hội thoại" not in assistant_body
+
+    findings_page = client.get("/project/1/findings?scope=code")
+    assert findings_page.status_code == 200
+    findings_body = findings_page.get_data(as_text=True)
+    assert "data-finding-criteria" in findings_body
+    assert "Tiêu chí ghi nhận một finding" in findings_body
+    assert "Biên nhận evidence" not in findings_body
+    assert "Trợ lý AI" in findings_body
 
 
 def test_ai_explanation_migration_adds_reuse_hash_to_existing_database():
@@ -1150,7 +1599,7 @@ def test_finding_migration_adds_separate_assignment_deadline():
     migrate_schema(engine)
     with engine.connect() as connection:
         columns = {row[1] for row in connection.execute(text("PRAGMA table_info(findings)"))}
-    assert {"assignee_user_id", "assignment_due_at", "due_at"} <= columns
+    assert {"assignee_user_id", "assignment_due_at", "due_at", "evidence_sha256"} <= columns
 
 
 def test_remediation_reuses_verified_matching_evidence_without_gemini(monkeypatch):
@@ -1508,6 +1957,28 @@ def test_dast_profiles_are_compared_independently():
     assert [finding.fingerprint for finding in baseline_diff["new"]] == ["baseline-only"]
     assert active_diff["fixed"] == []
     assert baseline_diff["fixed"] == []
+
+
+def test_baseline_active_profile_comparison_is_not_a_fix_diff():
+    baseline = [
+        SimpleNamespace(id=1, fingerprint="shared", severity="medium", title="Shared"),
+        SimpleNamespace(id=2, fingerprint="baseline-only", severity="low", title="Baseline only"),
+        SimpleNamespace(fingerprint=None, severity="informational"),
+    ]
+    active = [
+        SimpleNamespace(id=3, fingerprint="shared", severity="medium", title="Shared"),
+        SimpleNamespace(id=4, fingerprint="active-only", severity="high", title="Active only"),
+    ]
+
+    result = compare_dast_profiles(baseline, active)
+
+    assert result["shared"] == 1
+    assert result["baseline_only_total"] == 1
+    assert result["active_only_total"] == 1
+    assert result["active_only_counts"]["security"] == 1
+    assert result["baseline_without_fingerprint"] == 1
+    assert [finding.title for finding in result["baseline_only_findings"]] == ["Baseline only"]
+    assert [finding.title for finding in result["active_only_findings"]] == ["Active only"]
 
 
 def test_combined_report_keeps_each_scan_stream_and_exports_cleanly():

@@ -5,8 +5,7 @@ import json
 from flask import abort, render_template, request
 from flask_login import login_required
 
-from dast.dast_coverage import (compare_dast_findings, compare_discovered_requests,
-                                newly_discovered_dast_findings, summarize_dast_findings)
+from dast.dast_coverage import compare_dast_findings, compare_dast_profiles, summarize_dast_findings
 from dast.dast_config import matches_current_dast_target
 from dast.dast_endpoint_inventory import coverage_state, endpoint_inventory_summary
 from dast.dast_runtime import docker_runtime_status
@@ -14,7 +13,7 @@ from scanning.diff_logic import apply_diff_to_status, diff_latest_two_runs
 from models import DastEndpointInventory, PendingCodeChange, Project, ScanRun
 from scanning.pipeline import (ScannerError, _bootstrap_dast_endpoint_inventory,
                       validate_dast_extra_origin, validate_dast_target)
-from repository.route_inventory import compare_routes, rank_route_guidance, suggest_auth_urls
+from repository.route_inventory import suggest_auth_urls
 from core.secrets_store import decrypt_secret
 
 
@@ -35,6 +34,67 @@ def register_overview_routes(
     severity_order,
 ):
     """Register dashboard views with explicit dependencies from the app core."""
+
+    def _dast_discovery_counts(scan_run):
+        try:
+            discovery = json.loads(scan_run.dast_discovery_json or "{}")
+        except (TypeError, ValueError):
+            discovery = {}
+        if not isinstance(discovery, dict):
+            discovery = {}
+        requests = discovery.get("requests")
+        requests = requests if isinstance(requests, dict) else {}
+        return {
+            "urls": discovery.get("total") if isinstance(discovery.get("total"), int) else None,
+            "requests": requests.get("total") if isinstance(requests.get("total"), int) else None,
+        }
+
+    def _dast_profile_summary(scan_run):
+        evidence = list(evidence_backed_findings(scan_run.findings))
+        normalized = list(summary_representatives(evidence))
+        severity = {level: sum(item.severity == level for item in normalized)
+                    for level in ("critical", "high", "medium", "low", "informational", "unknown")}
+        return {
+            "run": scan_run,
+            "evidence_count": len(evidence),
+            "finding_count": len(normalized),
+            "severity": severity,
+            **_dast_discovery_counts(scan_run),
+            "findings": normalized,
+        }
+
+    def _profile_comparison(db_session, run):
+        """Return the nearest completed opposite profile for the same snapshot."""
+        if (run.scan_scope != "dast" or run.status != "completed"
+                or run.scan_profile not in {"baseline", "active"}
+                or not run.dast_target_snapshot):
+            return None
+        counterpart_profile = "active" if run.scan_profile == "baseline" else "baseline"
+        candidates = (db_session.query(ScanRun)
+                      .filter(ScanRun.project_id == run.project_id,
+                              ScanRun.repository_generation == run.repository_generation,
+                              ScanRun.scan_scope == "dast",
+                              ScanRun.scan_profile == counterpart_profile,
+                              ScanRun.status == "completed",
+                              ScanRun.dast_target_snapshot == run.dast_target_snapshot)
+                      .order_by(ScanRun.created_at.desc(), ScanRun.id.desc()).all())
+        if not candidates:
+            return None
+
+        def _distance(candidate):
+            try:
+                return abs((candidate.created_at - run.created_at).total_seconds()), -(candidate.id or 0)
+            except (AttributeError, TypeError):
+                return 0, -(candidate.id or 0)
+
+        counterpart = min(candidates, key=_distance)
+        baseline_run, active_run = (
+            (run, counterpart) if run.scan_profile == "baseline" else (counterpart, run)
+        )
+        baseline = _dast_profile_summary(baseline_run)
+        active = _dast_profile_summary(active_run)
+        comparison = compare_dast_profiles(baseline["findings"], active["findings"])
+        return {"baseline": baseline, "active": active, **comparison}
 
     @app.route("/project/<int:project_id>")
     @login_required
@@ -153,7 +213,14 @@ def register_overview_routes(
                 "summary_findings": summary_findings,
                 "unverified_count": len(run.findings) - len(display_findings),
             })
-        dast_results_run = dast_runs[0] if dast_runs else None
+        # One dashboard "new" value must describe one current DAST stream.
+        # Do not combine the newest Baseline and Active runs: an older
+        # Baseline delta is not a change from the user's most recent scan.
+        dast_results_run = next((
+            run for run in dast_runs
+            if matches_current_dast_target(run, project.dast_target_url)
+            and not is_empty_stopped_result(run)
+        ), dast_runs[0] if dast_runs else None)
         all_code_findings = list(results_run.findings) if results_run else []
         findings = evidence_backed_findings(all_code_findings)
         code_unverified_count = len(all_code_findings) - len(findings)
@@ -186,26 +253,19 @@ def register_overview_routes(
             for key in ("new", "unchanged", "fixed")
         }
         code_comparison_ready = raw_code_diff.get("comparison_status") == "comparable"
-        dast_comparison_ready = any(
-            raw_diff.get("comparison_status") == "comparable" for raw_diff in raw_dast_diffs
+        latest_dast_diff = (
+            diff_latest_two_runs(
+                db_session, project_id, "dast", dast_results_run.scan_profile,
+            )
+            if dast_results_run and (dast_results_run.scan_profile or "legacy") != "legacy"
+            else {"new": [], "comparison_status": "no_completed_run"}
         )
+        dast_comparison_ready = latest_dast_diff.get("comparison_status") == "comparable"
         code_new_count = len(code_diff["new"]) if code_comparison_ready else 0
-        # This dashboard metric is intentionally broader than the per-profile
-        # diff: it shows risks first observed by any current Baseline/Active
-        # evidence stream on this target. It never writes finding status.
-        current_dast_runs = [
-            card["run"] for card in dast_profile_cards
-            if card["profile"] in {"baseline", "active"}
-        ]
-        target_dast_history = [
-            run for run in dast_runs
-            if (matches_current_dast_target(run, project.dast_target_url)
-                and (run.scan_profile or "legacy") in {"baseline", "active"})
-        ]
-        dast_discovered_findings = newly_discovered_dast_findings(
-            current_dast_runs, target_dast_history, evidence_backed_findings,
+        dast_new_count = (
+            len(finding_summary_groups(evidence_backed_findings(latest_dast_diff.get("new", []))))
+            if dast_comparison_ready else 0
         )
-        dast_new_count = len(finding_summary_groups(dast_discovered_findings))
         risk_groups = finding_summary_groups(current_security_findings)
         open_finding_count = sum(
             any(finding.severity != "informational" and finding.status not in {"fixed", "ignored"}
@@ -231,7 +291,7 @@ def register_overview_routes(
             run.evidence_findings = evidence_backed_findings(run.findings)
             run.unverified_finding_count = len(run.findings) - len(run.evidence_findings)
             run.code_coverage = None
-            run.route_comparison = None
+            run.dast_profile_comparison = None
             if run.scan_scope == "code" and run.code_coverage_json:
                 try:
                     run.code_coverage = json.loads(run.code_coverage_json)
@@ -259,13 +319,7 @@ def register_overview_routes(
                         run.dast_discovery = json.loads(run.dast_discovery_json)
                     except (ValueError, TypeError):
                         pass
-        route_source = next((candidate for candidate in runs
-                             if candidate.repository_generation == project.repository_generation
-                             and candidate.scan_scope == "code"
-                             and candidate.scan_mode == "full"
-                             and candidate.code_coverage and candidate.code_coverage.get("routes")), None)
         for index, run in enumerate(runs):
-            run.dast_coverage_comparison = None
             if run.scan_scope == "dast" and run.status == "completed" and run.dast_target_snapshot:
                 previous_findings_run = next((candidate for candidate in runs[index + 1:]
                     if candidate.scan_scope == "dast" and candidate.status == "completed"
@@ -282,29 +336,8 @@ def register_overview_routes(
                     )
                     finding_comparison["previous_run_id"] = previous_findings_run.id
                     run.dast_finding_comparison = finding_comparison
-            if run.scan_scope != "dast" or not run.dast_discovery:
-                continue
-            if route_source and run.repository_generation == project.repository_generation:
-                run.route_comparison = compare_routes(route_source.code_coverage["routes"], run.dast_discovery)
-                run.route_source_id = route_source.id
-                run.route_catalog_truncated = bool(route_source.code_coverage["routes"].get("truncated"))
-                if run.route_comparison is not None:
-                    finding_files = {
-                        finding.file_path.replace("\\", "/") for finding in evidence_backed_findings(route_source.findings)
-                        if finding.file_path and finding.tool in {"bandit", "semgrep"}
-                    }
-                    run.route_comparison = rank_route_guidance(run.route_comparison, finding_files)
-            previous = next((candidate for candidate in runs[index + 1:]
-                             if candidate.scan_scope == "dast" and candidate.status == "completed"
-                             and candidate.repository_generation == run.repository_generation
-                             and candidate.scan_profile == run.scan_profile
-                             and candidate.dast_target_snapshot == run.dast_target_snapshot
-                             and candidate.dast_discovery), None)
-            if previous:
-                comparison = compare_discovered_requests(run.dast_discovery, previous.dast_discovery)
-                if comparison is not None:
-                    comparison["previous_run_id"] = previous.id
-                    run.dast_coverage_comparison = comparison
+            if run.scan_scope == "dast":
+                run.dast_profile_comparison = _profile_comparison(db_session, run)
         detail_id = request.args.get("scan_detail", type=int)
         if detail_id is not None:
             detail_run = next((run for run in runs if run.id == detail_id), None)

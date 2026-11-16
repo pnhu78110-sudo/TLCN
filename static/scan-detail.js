@@ -11,7 +11,6 @@
     if (!search || !previous || !next || !count || !empty) return;
     const isInventory = container.hasAttribute('data-inventory-table');
     const inventoryMode = isInventory ? container.getAttribute('data-inventory-mode') : null;
-    const inventoryToolFilter = isInventory ? container.querySelector('[data-inventory-tool-filter]') : null;
     const toolButtons = isInventory ? Array.from(container.querySelectorAll('[data-inventory-tool]')) : [];
     const columns = isInventory ? Array.from(container.querySelectorAll('[data-inventory-column]')) : [];
     const hint = isInventory ? container.querySelector('[data-inventory-hint]') : null;
@@ -28,13 +27,6 @@
         if (inventoryMode === 'tool') {
           const rowState = row.getAttribute(`data-inventory-${selectedTool}`);
           matchesState = state === 'all' ? ['recorded', 'error'].includes(rowState) : rowState === state;
-        } else if (inventoryMode === 'unrecorded') {
-          const tool = inventoryToolFilter ? inventoryToolFilter.value : 'all';
-          const tools = tool === 'all' ? ['bandit', 'semgrep'] : [tool];
-          matchesState = tools.some((name) => {
-            const rowState = row.getAttribute(`data-inventory-${name}`);
-            return rowState === 'unknown';
-          });
         } else {
           matchesState = state === 'all' || row.dataset.tableState === state;
         }
@@ -51,7 +43,6 @@
     };
     search.addEventListener('input', () => { page = 0; render(); });
     if (filter) filter.addEventListener('change', () => { page = 0; render(); });
-    if (inventoryToolFilter) inventoryToolFilter.addEventListener('change', () => { page = 0; render(); });
     previous.addEventListener('click', () => { page -= 1; render(); });
     next.addEventListener('click', () => { page += 1; render(); });
     const selectTool = (button) => {
@@ -62,7 +53,7 @@
       if (recordedLabel) recordedLabel.textContent = selectedTool === 'osv-scanner' ? 'Nguồn OSV báo có finding' : 'Tool ghi nhận file';
       if (hint) hint.textContent = selectedTool === 'osv-scanner'
         ? 'OSV chỉ ghi nhận nguồn có finding, không phải tất cả file đã quét; bảng cũng hiển thị lỗi nếu có.'
-        : 'Bảng gồm file công cụ ghi nhận và file công cụ báo lỗi. Các file bị bỏ qua hoặc chưa xác định nằm ở phần bên dưới.';
+        : 'Bảng gồm file công cụ ghi nhận và file công cụ báo lỗi.';
       page = 0;
       render();
     };

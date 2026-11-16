@@ -1,15 +1,15 @@
 """Finding list and finding-detail views."""
 
-from flask import abort, render_template, request
+from flask import abort, jsonify, render_template, request
 from flask_login import current_user, login_required
 
 from scanning.diff_logic import diff_latest_two_runs
-from dast.dast_coverage import newly_discovered_dast_findings
 from dast.dast_config import matches_current_dast_target
 from models import (AIFeedback, AIExplanationVersion, Finding, FindingComment,
                     FindingStatusLog, Project, ScanRun)
 from services.ai_service import scanner_guidance
 from services.finding_verification import rescan_verification_state
+from scanning.severity_evidence import finding_admission_evidence, scanner_evidence_receipt
 
 
 def register_finding_routes(
@@ -89,17 +89,31 @@ def register_finding_routes(
                               candidates[0] if candidates else None)
             findings = list(latest_run.findings) if latest_run else []
             comparison_runs = [latest_run] if latest_run else []
-        unverified_finding_count = len(findings) - len(evidence_backed_findings(findings))
-        findings = evidence_backed_findings(findings)
+        # Audit the records before UI filtering. Only reproducible scanner
+        # evidence is allowed into aggregate views, reports, and AI context.
+        candidate_findings = list(findings)
+        verified_findings = evidence_backed_findings(candidate_findings)
+        unverified_finding_count = len(candidate_findings) - len(verified_findings)
+        findings = verified_findings
         severity_filter = request.args.get("severity")
         if severity_filter:
             findings = [finding for finding in findings if finding.severity == severity_filter]
         change_filter = request.args.get("change")
-        if change_filter not in {None, "new", "discovered"}:
+        if change_filter not in {None, "new"}:
             abort(400)
         comparison_states, comparison_notes = {}, []
+        # In the combined inbox, "new" is tied to the most recent DAST run,
+        # not to a separate older Baseline stream.
+        latest_dast_for_new = max(
+            (run for run in comparison_runs if run and run.scan_scope == "dast"),
+            key=lambda run: run.created_at,
+            default=None,
+        )
         for run in comparison_runs:
             if not run:
+                continue
+            if (change_filter == "new" and scope == "all" and run.scan_scope == "dast"
+                    and latest_dast_for_new and run.id != latest_dast_for_new.id):
                 continue
             if run.scan_scope == "code" and run.scan_mode == "changed":
                 comparison_notes.append(
@@ -143,83 +157,50 @@ def register_finding_routes(
                 )
         if change_filter == "new":
             findings = [finding for finding in findings if comparison_states.get(finding.id) == "added"]
-        elif change_filter == "discovered":
-            # Dashboard discovery is broader than a same-profile diff: a risk
-            # first observed by Active is relevant even when Baseline cannot be
-            # used as its comparable predecessor. This remains read-only.
-            latest_dast_by_profile = {}
-            target_dast_runs = [
-                run for run in query.filter(ScanRun.scan_scope == "dast")
-                .order_by(ScanRun.created_at.desc()).all()
-                if (matches_current_dast_target(run, project.dast_target_url)
-                    and (run.scan_profile or "legacy") in {"baseline", "active"})
-            ]
-            for run in target_dast_runs:
-                if not is_empty_stopped_result(run):
-                    latest_dast_by_profile.setdefault(run.scan_profile or "legacy", run)
-            discovered_dast_ids = {
-                finding.id for finding in newly_discovered_dast_findings(
-                    list(latest_dast_by_profile.values()), target_dast_runs,
-                    evidence_backed_findings,
-                )
-            }
-            for finding_id in discovered_dast_ids:
-                comparison_states[finding_id] = "discovered"
-            findings = [
-                finding for finding in findings
-                if (finding.scan_run.scan_scope == "code" and comparison_states.get(finding.id) == "added")
-                or (finding.scan_run.scan_scope == "dast" and finding.id in discovered_dast_ids)
-            ]
         findings = sorted(findings, key=lambda finding: severity_order.get(finding.severity, 9))
         evidence_instance_count = len(findings)
         summary_finding_count = len(summary_representatives(findings))
-        profile_evidence_notes = {}
-        dast_findings = [finding for finding in findings if finding.scan_run.scan_scope == "dast"]
-        if dast_findings:
-            note_generation = latest_run.repository_generation if latest_run else project.repository_generation
-            latest_profile_runs = {}
-            for run in (history_query.filter(
-                    ScanRun.repository_generation == note_generation,
-                    ScanRun.scan_scope == "dast",
-            ).order_by(ScanRun.created_at.desc()).all()):
-                if (matches_current_dast_target(run, project.dast_target_url)
-                        and not is_empty_stopped_result(run)):
-                    latest_profile_runs.setdefault(run.scan_profile or "legacy", run)
-            by_target_and_fingerprint = {}
-            for profile, run in latest_profile_runs.items():
-                if not run.dast_target_snapshot:
-                    continue
-                for candidate in evidence_backed_findings(run.findings):
-                    if candidate.fingerprint:
-                        by_target_and_fingerprint.setdefault(
-                            (run.dast_target_snapshot, candidate.fingerprint), []
-                        ).append((profile, run.display_number))
-            profile_label = {"baseline": "Baseline", "active": "Active", "legacy": "DAST cũ"}
-            for finding in dast_findings:
-                scan_run = finding.scan_run
-                if not finding.fingerprint or not scan_run.dast_target_snapshot:
-                    continue
-                current_profile = scan_run.scan_profile or "legacy"
-                related = [
-                    (profile, display_number)
-                    for profile, display_number in by_target_and_fingerprint.get(
-                        (scan_run.dast_target_snapshot, finding.fingerprint), []
-                    ) if profile != current_profile
-                ]
-                if related:
-                    labels = ", ".join(
-                        f"{profile_label.get(profile, profile.capitalize())} #{display_number}"
-                        for profile, display_number in sorted(related)
-                    )
-                    profile_evidence_notes[finding.id] = f"Có evidence cùng fingerprint ở {labels}"
         return render_template(
             "findings.html", project=project, findings=findings,
             severity_filter=severity_filter, scope=scope, latest_run=latest_run,
-            profile_evidence_notes=profile_evidence_notes, comparison_states=comparison_states,
             comparison_notes=list(dict.fromkeys(comparison_notes)), selected_run_id=selected_run_id,
             change_filter=change_filter, unverified_finding_count=unverified_finding_count,
             evidence_instance_count=evidence_instance_count, summary_finding_count=summary_finding_count,
         )
+
+    @app.route("/project/<int:project_id>/findings/<int:finding_id>/evidence-receipt")
+    @login_required
+    @project_access_required
+    def finding_evidence_receipt(project_id, finding_id):
+        """Expose a redacted, machine-readable receipt for one stored result."""
+        db_session = session_factory()
+        finding = db_session.get(Finding, finding_id)
+        if not finding or not finding.scan_run or finding.scan_run.project_id != project_id:
+            abort(404)
+        receipt = scanner_evidence_receipt(finding)
+        run = finding.scan_run
+        tool_run = next((item for item in run.tool_runs if item.tool == finding.tool), None)
+        receipt["finding"] = {
+            "id": finding.id,
+            "title": finding.title,
+            "location": {
+                "path": finding.file_path,
+                "line": finding.line_number,
+            },
+        }
+        receipt["scan_run"] = {
+            "display_number": run.display_number,
+            "scope": run.scan_scope,
+            "profile": run.scan_profile if run.scan_scope == "dast" else None,
+            "status": run.status,
+            "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        }
+        receipt["tool_execution"] = {
+            "status": tool_run.status if tool_run else "legacy_not_recorded",
+            "started_at": tool_run.started_at.isoformat() if tool_run and tool_run.started_at else None,
+            "finished_at": tool_run.finished_at.isoformat() if tool_run and tool_run.finished_at else None,
+        }
+        return jsonify(receipt)
 
     @app.route("/project/<int:project_id>/findings/<int:finding_id>")
     @login_required
@@ -230,6 +211,11 @@ def register_finding_routes(
         if not finding or not finding.scan_run or finding.scan_run.project_id != project_id:
             abort(404)
         project = db_session.get(Project, project_id)
+        admission = finding_admission_evidence(
+            finding,
+            current_repository_generation=project.repository_generation,
+            current_dast_target=project.dast_target_url,
+        )
         assign_project_scan_numbers(db_session, project_id)
         reappearance = manual_fixed_reappearance(db_session, finding)
         if reappearance:
@@ -290,4 +276,5 @@ def register_finding_routes(
             ai_versions=ai_versions, ai_remediations=ai_remediations,
             ai_quality_stats=ai_quality_stats(db_session, project_id), reappearance=reappearance,
             dast_aggregation=dast_origin_aggregation(finding), verification_state=verification_state,
+            admission=admission,
         )

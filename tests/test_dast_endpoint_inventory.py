@@ -9,7 +9,7 @@ from dast.dast_endpoint_inventory import (
     clear_dast_endpoint_observations, coverage_state, endpoint_inventory_summary, entries_from_discovery,
     entries_from_openapi_routes, entries_from_routes, openapi_route_metadata,
     prune_repeated_scope_base_observations, refresh_endpoint_seed_safety,
-    replace_code_route_entries, upsert_endpoint_entries,
+    rebuild_endpoint_inventory_from_history, replace_code_route_entries, upsert_endpoint_entries,
 )
 from dast.dast_coverage import newly_discovered_dast_findings
 from models import Base, DastEndpointInventory, Project, ScanRun, Team
@@ -232,6 +232,57 @@ def test_clearing_history_inventory_removes_dast_observations_but_keeps_code_rou
     assert [(record.path, record.source_code, record.source_dast, record.observed_by_zap) for record in records] == [
         ("/from-code", 1, 0, 0),
     ]
+
+
+def test_rebuild_inventory_excludes_deleted_run_and_uses_only_remaining_history():
+    """A deleted DAST run must not leave crawl seeds in the derived cache."""
+    session, project = _project_session()
+    project.dast_target_url = "http://localhost:8000"
+    code_run = ScanRun(
+        project_id=project.id, status="completed", scan_scope="code", scan_mode="full",
+        code_coverage_json=json.dumps({"routes": {"items": [
+            {"method": "GET", "path": "/from-code", "file": "urls.py"},
+        ]}}),
+    )
+    deleted_dast = ScanRun(
+        project_id=project.id, status="completed", scan_scope="dast",
+        dast_target_snapshot="http://localhost:8000",
+        dast_discovery_json=json.dumps({"urls": [
+            "http://host.docker.internal:8000/only-deleted",
+        ]}),
+    )
+    retained_dast = ScanRun(
+        project_id=project.id, status="completed", scan_scope="dast",
+        dast_target_snapshot="http://localhost:8000",
+        dast_discovery_json=json.dumps({"urls": [
+            "http://host.docker.internal:8000/still-present",
+        ]}),
+    )
+    session.add_all([code_run, deleted_dast, retained_dast])
+    session.commit()
+
+    # Simulate the stale cache left by an older release before history deletion.
+    upsert_endpoint_entries(
+        session, project.id,
+        entries_from_discovery(json.loads(deleted_dast.dast_discovery_json),
+                               "http://host.docker.internal:8000"),
+        deleted_dast.id,
+    )
+    session.commit()
+
+    rebuilt = rebuild_endpoint_inventory_from_history(
+        session, project.id, target_snapshot=project.dast_target_url,
+        target="http://host.docker.internal:8000", excluded_run_ids=(deleted_dast.id,),
+    )
+    records = {(record.origin_scope, record.path): record
+               for record in session.query(DastEndpointInventory).filter_by(project_id=project.id).all()}
+
+    assert rebuilt["code_run_id"] == code_run.id
+    assert rebuilt["dast_runs_replayed"] == 1
+    assert ("auto", "/from-code") in records
+    assert ("target", "/still-present") in records
+    assert ("target", "/only-deleted") not in records
+    assert records[("target", "/still-present")].last_seen_run_id == retained_dast.id
 
 
 def test_coverage_distinguishes_openapi_candidates_from_zap_observations():

@@ -13,12 +13,20 @@ from services.finding_verification import rescan_verification_state
 _VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 
-def _assignment_due_from_form(raw_value: str | None) -> datetime:
-    """Parse a browser-local Vietnamese deadline into the UTC-naive DB format."""
+def _assignment_due_from_form(raw_value: str | None, raw_time: str | None = None) -> datetime:
+    """Parse a due date; an omitted time means the end of the selected day."""
+    value = (raw_value or "").strip()
     try:
-        local_due = datetime.strptime((raw_value or "").strip(), "%Y-%m-%dT%H:%M")
+        if "T" in value:  # Accept historic datetime-local submissions too.
+            local_due = datetime.strptime(value, "%Y-%m-%dT%H:%M")
+        else:
+            selected_time = (raw_time or "").strip() or "23:59"
+            clock = datetime.strptime(selected_time, "%H:%M")
+            local_due = datetime.strptime(value, "%Y-%m-%d").replace(
+                hour=clock.hour, minute=clock.minute,
+            )
     except ValueError as error:
-        raise ValueError("Hãy chọn hạn giao việc hợp lệ.") from error
+        raise ValueError("Hãy chọn ngày hạn giao việc hợp lệ.") from error
     local_due = local_due.replace(tzinfo=_VN_TZ)
     if local_due <= datetime.now(_VN_TZ):
         raise ValueError("Hạn giao việc phải ở tương lai.")
@@ -70,7 +78,9 @@ def register_collaboration_routes(
                 flash("Khi giao lại finding, hãy nêu lý do ngắn cho người cũ và người mới.", "error")
                 return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
             try:
-                assignment_due_at = _assignment_due_from_form(request.form.get("assignment_due_at"))
+                assignment_due_at = _assignment_due_from_form(
+                    request.form.get("assignment_due_at"), request.form.get("assignment_due_time"),
+                )
             except ValueError as error:
                 flash(str(error), "error")
                 return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))

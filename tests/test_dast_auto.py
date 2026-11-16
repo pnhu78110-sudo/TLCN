@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from scanning.diff_logic import diff_latest_two_runs
 from models import Base, Finding, Project, ScanRun, Team
-from scanning.pipeline import ScannerError, _dast_seed_guidance, _dast_seed_url_from_inventory_path, _finding_fingerprint, _redact_dast_payload, _recoverable_zap_xml_prolog_warning, _safe_dast_seed_url, _write_auto_dast_plan, _write_client_spider_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin, zap_semantic_alert_key
+from scanning.pipeline import ScannerError, _dast_seed_guidance, _dast_seed_url_from_inventory_path, _finding_fingerprint, _redact_dast_payload, _recoverable_zap_xml_prolog_warning, _request_observation_from_plan, _safe_dast_seed_url, _write_auto_dast_plan, _write_client_spider_plan, _zap_phase_durations, _ensure_zap_ajax_spider, run_full_scan, validate_dast_target, validate_dast_extra_origin, zap_semantic_alert_key
 from dast.dast_preflight import _OPENAPI_PROBE, _PROBE
 from core.db_migrations import migrate_schema
 from dast.dast_coverage import compare_discovered_requests
@@ -49,6 +49,22 @@ def test_har_discovery_summarizes_methods_and_redacts_secrets(tmp_path):
     assert all(item["url"] == "http://example.test/api/users/{value}" for item in result["items"])
     assert "SECRET" not in json.dumps(result) and "password" not in json.dumps(result)
     assert _read_discovered_requests(str(har), "http://example.test", max_bytes=1) is None
+
+
+def test_har_observation_receipt_lists_only_jobs_before_har_export():
+    plan = {"jobs": [
+        {"type": "requestor"},
+        {"type": "spider"},
+        {"type": "openapi"},
+        {"type": "export", "parameters": {"type": "url"}},
+        {"type": "export", "parameters": {"type": "har"}},
+        {"type": "activeScan"},
+    ]}
+    assert _request_observation_from_plan(plan) == {
+        "format": "har", "captured_before": "active_scan",
+        "steps": ["requestor", "spider", "openapi"],
+    }
+    assert _request_observation_from_plan({"jobs": [{"type": "spider"}]}) is None
 
 
 def test_coverage_comparison_never_guesses_for_old_or_truncated_runs():
@@ -221,6 +237,12 @@ def test_dast_seed_guidance_uses_previous_gets_and_static_routes_safely():
     assert meta["skipped_dynamic_code_routes"] == 1
     assert meta["architecture_classification"] == "spa_separate_backend"
     assert meta["architecture_client_spider_hint"] is True
+    assert meta["seed_routes"] == [
+        {"method": "GET", "path": "/api/v1/reports", "origin_scope": "auto",
+         "sources": ["Route Code Scan"], "sast_priority": True, "observed_by_zap": False},
+        {"method": "GET", "path": "/orders", "origin_scope": "target",
+         "sources": ["DAST trước"], "sast_priority": False, "observed_by_zap": True},
+    ]
 
 
 def test_dast_seed_guidance_uses_safe_site_tree_urls_when_har_is_unavailable():

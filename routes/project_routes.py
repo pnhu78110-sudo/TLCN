@@ -1,12 +1,54 @@
 """Project creation and settings routes."""
 
 import secrets
+from datetime import datetime, timedelta, timezone
 
-from flask import flash, redirect, render_template, request, url_for
+from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 
-from models import DastEndpointInventory, Project, Team, TeamMember
+from models import (
+    AIChatMessage,
+    AIUsageEvent,
+    AuditLog,
+    DastEndpointInventory,
+    Finding,
+    Notification,
+    Project,
+    ScanRun,
+    Team,
+    TeamMember,
+)
 from core.secrets_store import encrypt_secret
+
+
+def _refresh_open_finding_sla_deadlines(session, project: Project) -> int:
+    """Apply the project's current SLA policy to unresolved findings."""
+    hours_by_severity = {
+        "critical": project.sla_critical_hours,
+        "high": project.sla_high_hours,
+        "medium": project.sla_medium_hours,
+    }
+    updated = 0
+    findings = (session.query(Finding).join(ScanRun)
+                .filter(
+                    ScanRun.project_id == project.id,
+                    Finding.status.notin_(("fixed", "ignored")),
+                ).all())
+    for finding in findings:
+        hours = hours_by_severity.get(finding.severity)
+        if not hours:
+            continue
+        detected_at = finding.created_at or datetime.now(timezone.utc)
+        if detected_at.tzinfo is None:
+            detected_at = detected_at.replace(tzinfo=timezone.utc)
+        due_at = detected_at + timedelta(hours=hours)
+        previous_due = finding.due_at
+        if previous_due and previous_due.tzinfo is None:
+            previous_due = previous_due.replace(tzinfo=timezone.utc)
+        if previous_due != due_at:
+            finding.due_at = due_at
+            updated += 1
+    return updated
 
 
 def register_project_routes(
@@ -133,16 +175,62 @@ def register_project_routes(
                 if github_token:
                     project.github_token_enc = encrypt_secret(github_token)
                 project.webhook_enabled = 1 if request.form.get("webhook_enabled") == "1" else 0
+                refreshed_deadlines = _refresh_open_finding_sla_deadlines(db_session, project)
                 write_audit_log(
                     db_session, "project.settings_changed", team_id=project.team_id,
                     project_id=project.id,
                     details=("Repository URL updated; endpoint inventory reset" if repository_changed
-                             else "Project name or settings updated"),
+                             else "Project settings updated")
+                    + f"; SLA deadlines refreshed for {refreshed_deadlines} unresolved findings",
                 )
                 db_session.commit()
-                flash("Đã lưu cấu hình project.", "success")
+                if refreshed_deadlines:
+                    flash(
+                        f"Đã lưu cấu hình và cập nhật hạn SLA cho {refreshed_deadlines} finding chưa xử lý.",
+                        "success",
+                    )
+                else:
+                    flash("Đã lưu cấu hình project.", "success")
                 return redirect(url_for("overview", project_id=project.id))
         return render_template(
             "project_form.html", project=project, teams=[], is_new=False,
             webhook_callback_url=webhook_callback_url(project),
         )
+
+    @app.route("/project/<int:project_id>/delete", methods=["POST"])
+    @login_required
+    @project_access_required
+    @owner_required
+    def delete_project(project_id):
+        """Delete one inactive project and its project-scoped records."""
+        db_session = session_factory()
+        project = db_session.get(Project, project_id)
+        if not project:
+            abort(404)
+
+        active_run = (db_session.query(ScanRun).filter(
+            ScanRun.project_id == project.id,
+            ScanRun.status.in_(("queued", "running", "stopping", "cancelling")),
+        ).first())
+        if active_run:
+            flash("Không thể xóa dự án khi còn lượt quét đang chạy.", "error")
+            return redirect(url_for("project_settings", project_id=project_id))
+
+        team_id = project.team_id
+        project_name = project.name
+        # These records point to Project directly rather than through its ORM cascades.
+        db_session.query(Notification).filter_by(project_id=project.id).delete(synchronize_session=False)
+        db_session.query(AIChatMessage).filter_by(project_id=project.id).delete(synchronize_session=False)
+        db_session.query(AIUsageEvent).filter_by(project_id=project.id).delete(synchronize_session=False)
+        db_session.query(AuditLog).filter_by(project_id=project.id).delete(synchronize_session=False)
+        db_session.delete(project)
+        db_session.flush()
+        write_audit_log(
+            db_session,
+            "project.deleted",
+            team_id=team_id,
+            details=f"Project deleted: {project_name}",
+        )
+        db_session.commit()
+        flash("Đã xóa dự án và dữ liệu liên quan.", "success")
+        return redirect(url_for("create_project"))

@@ -57,6 +57,37 @@ def compare_dast_findings(current, previous):
             "missing_counts": summarize_dast_findings(missing)}
 
 
+def compare_dast_profiles(baseline_findings, active_findings):
+    """Compare two profile result sets without treating either as a fix diff.
+
+    Baseline and Active use intentionally different testing behaviour. The
+    result therefore describes where the same normalized fingerprint appeared,
+    rather than calling a profile-only result new, fixed, or a coverage rate.
+    """
+    baseline = {finding.fingerprint: finding for finding in baseline_findings if finding.fingerprint}
+    active = {finding.fingerprint: finding for finding in active_findings if finding.fingerprint}
+    shared = baseline.keys() & active.keys()
+    baseline_only = baseline.keys() - active.keys()
+    active_only = active.keys() - baseline.keys()
+    # Keep the actual representatives as well as the totals.  A profile
+    # comparison is only useful when a reviewer can open the records that
+    # make up the two "only" counts.
+    baseline_only_items = [baseline[key] for key in sorted(baseline_only)]
+    active_only_items = [active[key] for key in sorted(active_only)]
+    return {
+        "shared": len(shared),
+        "baseline_only_total": len(baseline_only),
+        "active_only_total": len(active_only),
+        "baseline_only_counts": summarize_dast_findings(baseline_only_items),
+        "active_only_counts": summarize_dast_findings(active_only_items),
+        # The view caps the list only for readability; totals remain exact.
+        "baseline_only_findings": baseline_only_items[:20],
+        "active_only_findings": active_only_items[:20],
+        "baseline_without_fingerprint": sum(not finding.fingerprint for finding in baseline_findings),
+        "active_without_fingerprint": sum(not finding.fingerprint for finding in active_findings),
+    }
+
+
 def compare_discovered_requests(current, previous):
     def pairs(discovery):
         if not isinstance(discovery, dict):

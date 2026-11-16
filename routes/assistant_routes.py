@@ -1,4 +1,5 @@
 """AI finding and project-chat endpoints."""
+import os
 
 from flask import abort, flash, jsonify, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
@@ -6,6 +7,20 @@ from flask_login import current_user, login_required
 from services.ai_service import AIServiceError, chat_prompt
 from models import AIChatMessage, Finding, Project
 from scanning.severity_evidence import scanner_evidence_state
+
+
+_CHAT_HISTORY_VIEW_LIMIT = 40
+_CHAT_HISTORY_CONTEXT_LIMIT = 12
+
+
+def _recent_chat_messages(session, project_id: int, user_id: int, limit: int):
+    """Return one user's project conversation oldest-first for safe context."""
+    messages = (session.query(AIChatMessage)
+                .filter_by(project_id=project_id, user_id=user_id)
+                .order_by(AIChatMessage.created_at.desc(), AIChatMessage.id.desc())
+                .limit(limit).all())
+    messages.reverse()
+    return messages
 
 
 def register_assistant_routes(
@@ -70,17 +85,28 @@ def register_assistant_routes(
             f"- [{finding.severity}] {finding.tool}: {finding.title} "
             f"({finding.file_path or '-'}:{finding.line_number or '-'}, rule={finding.rule_id or '-'})"
         )
+        history = [
+            (message.role, message.content)
+            for message in _recent_chat_messages(
+                db_session, project_id, current_user.id, _CHAT_HISTORY_CONTEXT_LIMIT,
+            )
+        ]
         db_session.add(AIChatMessage(
             project_id=project_id, user_id=current_user.id, role="user",
             content=f"[Finding #{finding.id}] {redact_sensitive_text(question, 1800)}",
         ))
         try:
-            answer = compact_assistant_reply(question, generate_gemini_text(chat_prompt(project, summary, [], question)))
+            answer = compact_assistant_reply(
+                question, generate_gemini_text(chat_prompt(project, summary, history, question)),
+            )
         except AIServiceError as error:
             db_session.rollback()
             flash(str(error), "error")
             return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
-        db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id, role="assistant", content=answer))
+        db_session.add(AIChatMessage(
+            project_id=project_id, user_id=current_user.id, role="assistant", content=answer,
+            source_kind="gemini_finding_context",
+        ))
         db_session.commit()
         flash("Gemini đã trả lời trong lịch sử chat của project.", "success")
         return redirect(url_for("assistant_chat", project_id=project_id))
@@ -93,12 +119,14 @@ def register_assistant_routes(
         db_session = session_factory()
         project = db_session.get(Project, project_id)
         suggested_question = request.args.get("question", "").strip()[:1800]
-        messages = (db_session.query(AIChatMessage)
-                    .filter_by(project_id=project_id, user_id=current_user.id)
-                    .order_by(AIChatMessage.created_at.desc()).limit(20).all())
-        messages.reverse()
-        return render_template("assistant_chat.html", project=project, messages=messages,
-                               suggested_question=suggested_question)
+        messages = _recent_chat_messages(
+            db_session, project_id, current_user.id, _CHAT_HISTORY_VIEW_LIMIT,
+        )
+        return render_template(
+            "assistant_chat.html", project=project, messages=messages,
+            suggested_question=suggested_question,
+            gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        )
 
     @app.route("/project/<int:project_id>/assistant/history")
     @login_required
@@ -107,12 +135,12 @@ def register_assistant_routes(
     def assistant_chat_history(project_id):
         """Return only the active user's short project chat history."""
         db_session = session_factory()
-        messages = (db_session.query(AIChatMessage)
-                    .filter_by(project_id=project_id, user_id=current_user.id)
-                    .order_by(AIChatMessage.created_at.desc()).limit(20).all())
-        messages.reverse()
+        messages = _recent_chat_messages(
+            db_session, project_id, current_user.id, _CHAT_HISTORY_VIEW_LIMIT,
+        )
         return jsonify({"messages": [
-            {"role": message.role, "content": message.content} for message in messages
+            {"role": message.role, "content": message.content, "source": message.source_kind}
+            for message in messages
         ]})
 
     @app.route("/project/<int:project_id>/assistant/chat", methods=["POST"])
@@ -132,7 +160,8 @@ def register_assistant_routes(
             db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
                                          role="user", content=safe_question))
             db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
-                                         role="assistant", content=local_answer))
+                                         role="assistant", content=local_answer,
+                                         source_kind="runtime_readiness"))
             db_session.commit()
             return jsonify({"answer": local_answer, "source": "runtime_readiness"})
         public_answer = public_runtime_setup_answer(project, question)
@@ -140,15 +169,15 @@ def register_assistant_routes(
             db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
                                          role="user", content=safe_question))
             db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
-                                         role="assistant", content=public_answer))
+                                         role="assistant", content=public_answer,
+                                         source_kind="repository_run_card"))
             db_session.commit()
             return jsonify({"answer": public_answer, "source": "repository_run_card"})
         if not reserve_gemini_request(db_session, project_id, current_user.id, "chat"):
             return jsonify({"error": gemini_quota_message()}), 429
-        prior_messages = (db_session.query(AIChatMessage)
-                          .filter_by(project_id=project_id, user_id=current_user.id)
-                          .order_by(AIChatMessage.created_at.desc()).limit(10).all())
-        prior_messages.reverse()
+        prior_messages = _recent_chat_messages(
+            db_session, project_id, current_user.id, _CHAT_HISTORY_CONTEXT_LIMIT,
+        )
         history = [(message.role, message.content) for message in prior_messages]
         db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
                                      role="user", content=safe_question))
@@ -163,6 +192,7 @@ def register_assistant_routes(
             db_session.rollback()
             return jsonify({"error": str(error)}), 503
         db_session.add(AIChatMessage(project_id=project_id, user_id=current_user.id,
-                                     role="assistant", content=answer))
+                                     role="assistant", content=answer,
+                                     source_kind="gemini_project_context"))
         db_session.commit()
-        return jsonify({"answer": answer})
+        return jsonify({"answer": answer, "source": "gemini_project_context"})

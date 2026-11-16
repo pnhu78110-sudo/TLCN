@@ -56,8 +56,8 @@ from dast.dast_config import matches_current_dast_target
 from dast.dast_readiness import check_dast_readiness
 from dast.dast_form_probe import FormProbeError
 from dast.dast_auth_auto import detect_dast_auth_configuration
-from dast.dast_endpoint_inventory import (clear_dast_endpoint_observations, coverage_state,
-                                     endpoint_inventory_summary)
+from dast.dast_endpoint_inventory import (coverage_state, endpoint_inventory_summary,
+                                     rebuild_endpoint_inventory_from_history)
 from repository.repo_setup_guide import (RepositoryGuideError, cached_repository_setup_context,
                               cached_repository_setup_run_card, github_repository_identity,
                               repository_url_from_question)
@@ -229,6 +229,27 @@ def _dast_auth_for_readiness(project: Project) -> tuple[dict | None, str | None]
         "header_name": project.dast_auth_header_name or "Authorization",
         "header_prefix": project.dast_auth_header_prefix or "Bearer ",
     }, None
+
+
+def _rebuild_project_endpoint_inventory(session, project: Project, excluded_run_ids=()):
+    """Rebuild derived DAST guidance after scan history changes.
+
+    The cache must never retain a URL solely because its source run was
+    deleted. Invalid current DAST configuration is not allowed to block a
+    history deletion; in that case only reproducible Code Scan routes return.
+    """
+    target = extra_origin = None
+    if project.dast_target_url:
+        try:
+            target = validate_dast_target(project.dast_target_url)
+            extra_origin = validate_dast_extra_origin(project.dast_extra_origin)
+        except ScannerError:
+            target = extra_origin = None
+    return rebuild_endpoint_inventory_from_history(
+        session, project.id, project.repository_generation,
+        target_snapshot=project.dast_target_url, target=target,
+        extra_origin=extra_origin, excluded_run_ids=excluded_run_ids,
+    )
 
 
 def csrf_token():
@@ -622,23 +643,46 @@ def _is_empty_stopped_result(run: ScanRun) -> bool:
 
 
 def assign_project_scan_numbers(session, project_id: int) -> dict[int, int]:
-    """Attach chronological, project-local numbers to loaded ScanRun objects.
+    """Attach stable, project-local presentation numbers to loaded ScanRun objects.
 
     Database IDs are intentionally global and must not be reset: other tables
     reference them and a reset risks linking a finding to the wrong scan.  The
-    ordinal below is only the label shown to people.  It starts at 1 for every
-    project and remains meaningful whether the run is Code Scan or DAST.
+    display order below is only the label shown to people. It starts at 1 for
+    every project, remains meaningful whether the run is Code Scan or DAST,
+    and does not rewrite other labels when an old run is deleted.
     """
     ordered_runs = (session.query(ScanRun)
                     .filter(ScanRun.project_id == project_id)
                     .order_by(ScanRun.created_at.asc(), ScanRun.id.asc()).all())
-    numbers = {run.id: position for position, run in enumerate(ordered_runs, start=1)}
+    numbers, used = {}, set()
+    for run in ordered_runs:
+        number = int(run.display_order or 0)
+        if number <= 0 or number in used:
+            number = 1
+            while number in used:
+                number += 1
+        numbers[run.id] = number
+        used.add(number)
     # Keep project-local labels stable during this request.
     session.info[("project_scan_numbers", project_id)] = numbers
     for run in ordered_runs:
         run._display_number = numbers[run.id]
         run._display_number_by_id = numbers
     return numbers
+
+
+def _next_project_scan_display_order(session, project_id: int) -> int:
+    """Find the first free visible label; internal IDs are never reused."""
+    used = {
+        int(number) for (number,) in session.query(ScanRun.display_order).filter(
+            ScanRun.project_id == project_id,
+            ScanRun.display_order.isnot(None),
+        ).all() if int(number or 0) > 0
+    }
+    number = 1
+    while number in used:
+        number += 1
+    return number
 
 
 def get_latest_run(session, project_id):
@@ -1377,6 +1421,7 @@ def _queue_scan(session, project_id: int, commit_hash: str | None, trigger: str,
     project = session.get(Project, project_id)
     scan_run = ScanRun(
         project_id=project_id, commit_hash=commit_hash, trigger=trigger,
+        display_order=_next_project_scan_display_order(session, project_id),
         created_at=datetime.now(timezone.utc), status="queued", scan_scope=scan_scope,
         repository_generation=(project.repository_generation if project else 1),
         scan_profile=scan_profile or ("code" if scan_scope == "code" else "legacy"),
@@ -1498,7 +1543,7 @@ register_scan_routes(
 
 register_scan_history_routes(
     app, SessionLocal, project_access_required, editor_required, owner_required,
-    clear_dast_endpoint_observations, write_audit_log,
+    _rebuild_project_endpoint_inventory, write_audit_log,
 )
 
 register_dast_config_routes(

@@ -18,6 +18,8 @@ from models import User, TeamMember, Project
 
 login_manager = LoginManager()
 login_manager.login_view = "login"
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 256
 
 
 def init_login(app, SessionLocal):
@@ -35,6 +37,21 @@ def hash_password(plain_password: str) -> str:
 
 def verify_password(user: User, plain_password: str) -> bool:
     return check_password_hash(user.password_hash, plain_password)
+
+
+def password_policy_error(password: str) -> str | None:
+    """Return a safe validation message for a new or reset password."""
+    if not isinstance(password, str) or not (PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH):
+        return f"Mật khẩu cần từ {PASSWORD_MIN_LENGTH} đến {PASSWORD_MAX_LENGTH} ký tự."
+    if not any(character.islower() for character in password):
+        return "Mật khẩu cần có ít nhất một chữ thường."
+    if not any(character.isupper() for character in password):
+        return "Mật khẩu cần có ít nhất một chữ hoa."
+    if not any(character.isdigit() for character in password):
+        return "Mật khẩu cần có ít nhất một chữ số."
+    if not any(not character.isalnum() and not character.isspace() for character in password):
+        return "Mật khẩu cần có ít nhất một ký hiệu đặc biệt."
+    return None
 
 
 def get_user_role(session, user_id: int, project_id: int) -> str | None:

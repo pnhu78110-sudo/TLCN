@@ -10,11 +10,31 @@
 .scan-section-head p { max-width: 920px; }
 .scan-kicker { color: var(--blue); font-size: 10px; font-weight: 800; letter-spacing: .09em; }
 .scan-summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.scan-dast-summary-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .scan-file-summary { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
 .scan-summary { min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 .scan-summary span { color: #6b7b93; font-size: 10px; font-weight: 800; letter-spacing: .04em; }
 .scan-summary strong { color: #233c60; font-size: 24px; line-height: 1; }
 .scan-summary small { color: #65748a; font-size: 11px; line-height: 1.45; }
+.scan-tool-overview-grid, .scan-phase-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.scan-tool-overview, .scan-phase { display: flex; min-width: 0; flex-direction: column; gap: 5px; padding: 13px 14px; border: 1px solid var(--border); border-left: 4px solid #9aabc1; border-radius: 8px; background: #fff; }
+.scan-tool-overview strong, .scan-phase strong { color: #273d5d; font-size: 13px; }
+.scan-tool-overview > span, .scan-phase > span { color: #3d5877; font-size: 12px; font-weight: 700; }
+.scan-tool-overview small, .scan-phase small { color: #687890; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.scan-tool-completed { border-left-color: #239567; }
+.scan-tool-not_applicable { border-left-color: #8b98aa; }
+.scan-tool-failed { border-left-color: #c75b37; }
+.scan-tool-stopped { border-left-color: #b3841c; }
+.scan-scope-brief { margin-top: 14px; color: #53627b; font-size: 12px; line-height: 1.6; }
+.scan-detail-block { padding: 0; }
+.scan-detail-block > summary { display: flex; flex-direction: column; gap: 4px; padding: 19px 22px; cursor: pointer; list-style: none; }
+.scan-detail-block > summary::-webkit-details-marker { display: none; }
+.scan-detail-block > summary::after { align-self: flex-start; color: #426285; content: 'Mở chi tiết'; font-size: 11px; font-weight: 700; }
+.scan-detail-block[open] > summary { border-bottom: 1px solid var(--border); }
+.scan-detail-block[open] > summary::after { content: 'Thu gọn'; }
+.scan-detail-content { padding: 0 22px 22px; }
+.scan-rule-list { margin: 10px 0 0; padding-left: 20px; color: #53627b; font-size: 12px; line-height: 1.6; }
+.scan-rule-list li + li { margin-top: 5px; }
 .scan-route-counts { margin: 16px 0; }
 .scan-route-counts .scan-summary { background: #f9fbfe; }
 .scan-note, .scan-notice { margin: 12px 0; padding: 12px 14px; border: 1px solid #cfe3fb; border-radius: 8px; background: #f2f8ff; color: #355373; font-size: 12px; line-height: 1.65; }
@@ -68,7 +88,9 @@
 .scan-tool-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
 @media (max-width: 850px) {
   .scan-detail-heading { align-items: flex-start; flex-direction: column; }
-  .scan-summary-grid { grid-template-columns: 1fr; }
+  .scan-summary-grid, .scan-dast-summary-grid { grid-template-columns: 1fr; }
   .scan-toolbar { align-items: stretch; flex-direction: column; }
   .scan-section { padding: 16px; }
+  .scan-detail-block > summary { padding: 16px; }
+  .scan-detail-content { padding: 0 16px 16px; }
 }

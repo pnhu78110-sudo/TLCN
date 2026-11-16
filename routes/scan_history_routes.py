@@ -14,7 +14,7 @@ def register_scan_history_routes(
     project_access_required,
     editor_required,
     owner_required,
-    clear_dast_endpoint_observations,
+    rebuild_endpoint_inventory,
     write_audit_log,
 ):
     """Register stop, cancel and deletion endpoints for scan history."""
@@ -88,11 +88,19 @@ def register_scan_history_routes(
         if run.status in {"queued", "running", "stopping", "cancelling"}:
             flash("Không thể xóa lần quét đang chạy. Hãy chờ job hoàn tất hoặc thất bại.", "error")
             return redirect(url_for("overview", project_id=project_id))
-        write_audit_log(db_session, "scan.deleted", team_id=run.project.team_id, project_id=project_id,
-                        details=f"Deleted completed scan run {run_id}; dependent findings removed")
+        project = run.project
         db_session.delete(run)
+        # Inventory is derived crawl guidance, not a second copy of history.
+        # Flush first so the reconstruction cannot read the run being deleted.
+        db_session.flush()
+        inventory = rebuild_endpoint_inventory(db_session, project, excluded_run_ids=(run_id,))
+        write_audit_log(
+            db_session, "scan.deleted", team_id=project.team_id, project_id=project_id,
+            details=(f"Deleted scan run {run_id}; dependent findings removed; "
+                     f"endpoint inventory rebuilt from remaining scans ({inventory['total']} endpoints)"),
+        )
         db_session.commit()
-        flash("Đã xóa lần quét và các finding thuộc lần quét này.", "success")
+        flash("Đã xóa lần quét và các finding thuộc lần quét này. Endpoint inventory đã được dựng lại từ các lượt còn lại.", "success")
         return redirect(url_for("overview", project_id=project_id))
 
     @app.route("/project/<int:project_id>/scan-history/delete", methods=["POST"])
@@ -100,7 +108,7 @@ def register_scan_history_routes(
     @project_access_required
     @owner_required
     def delete_scan_history(project_id):
-        """Delete inactive scan history and reset the DAST endpoint inventory."""
+        """Delete inactive scan history and remove all derived endpoint guidance."""
         db_session = session_factory()
         project = db_session.get(Project, project_id)
         if not project:
@@ -111,15 +119,17 @@ def register_scan_history_routes(
             return redirect(url_for("overview", project_id=project_id))
         for run in runs:
             db_session.delete(run)
-        cleared_inventory = clear_dast_endpoint_observations(
-            db_session, project_id, project.repository_generation,
+        db_session.flush()
+        inventory = rebuild_endpoint_inventory(
+            db_session, project, excluded_run_ids=tuple(run.id for run in runs),
         )
         write_audit_log(db_session, "scan.history_deleted", team_id=project.team_id,
                         project_id=project_id,
-                        details=f"Deleted {len(runs)} inactive scan runs; refreshed {cleared_inventory} DAST endpoints")
+                        details=(f"Deleted {len(runs)} inactive scan runs; endpoint inventory rebuilt "
+                                 f"from remaining scans ({inventory['total']} endpoints)"))
         db_session.commit()
         flash(
-            f"Đã xóa toàn bộ {len(runs)} lần quét của project và làm mới {cleared_inventory} endpoint inventory DAST.",
+            f"Đã xóa toàn bộ {len(runs)} lần quét của project và xóa endpoint inventory dẫn đường của lịch sử đó.",
             "success",
         )
         return redirect(url_for("overview", project_id=project_id))

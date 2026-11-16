@@ -50,7 +50,7 @@ assert.ok(rows.every(row => row.hidden));
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js is not installed")
-def test_inventory_keeps_unknown_sast_state_separate_from_osv_evidence():
+def test_inventory_keeps_tool_evidence_and_parse_errors_separate():
     script_path = Path(__file__).resolve().parents[1] / "static" / "scan-detail.js"
     harness = r"""
 const fs = require('fs');
@@ -74,23 +74,22 @@ const makeRows = () => Array.from({length: 33}, (_, i) => ({hidden:false, datase
   }}));
 function table(mode) {
   const search = control(), filter = control('all'), prev = control(), next = control();
-  const count = control(), empty = control(), hint = control(), label = control(), toolFilter = control('all');
-  const rows = makeRows().filter((row, i) => mode === 'tool' || i >= 20);
+  const count = control(), empty = control(), hint = control(), label = control();
+  const rows = makeRows();
   const columns = ['bandit', 'semgrep', 'osv-scanner'].map(name => ({hidden:false, dataset:{inventoryColumn:name}}));
   const items = {'[data-table-search]':search, '[data-table-filter]':filter, '[data-table-prev]':prev,
     '[data-table-next]':next, '[data-table-count]':count, '[data-table-empty]':empty,
-    '[data-inventory-hint]':hint, '[data-inventory-recorded]':label,
-    '[data-inventory-tool-filter]': mode === 'unrecorded' ? toolFilter : null};
+    '[data-inventory-hint]':hint, '[data-inventory-recorded]':label};
   const controls = [{hidden:true}, {hidden:true}];
   const container = {hasAttribute: name => name === 'data-inventory-table',
-    getAttribute: name => name === 'data-inventory-mode' ? mode : null,
+    getAttribute: name => name === 'data-inventory-mode' ? 'tool' : null,
     querySelector: selector => items[selector],
-    querySelectorAll(selector) { return selector === '[data-table-row]' ? rows : selector === '[data-inventory-tool]' ? (mode === 'tool' ? tools : [])
+    querySelectorAll(selector) { return selector === '[data-table-row]' ? rows : selector === '[data-inventory-tool]' ? tools
       : selector === '[data-inventory-column]' ? columns : controls; }};
-  return {container, search, filter, prev, next, count, empty, hint, label, rows, columns, toolFilter};
+  return {container, search, filter, prev, next, count, empty, hint, label, rows, columns};
 }
-const primary = table('tool'), separate = table('unrecorded');
-global.document = {querySelectorAll: () => [primary.container, separate.container]};
+const primary = table();
+global.document = {querySelectorAll: () => [primary.container]};
 eval(fs.readFileSync(process.argv[1], 'utf8'));
 assert.ok(tools.every(tool => !tool.disabled));
 assert.strictEqual(primary.count.textContent, 'Hiển thị 1–15 / 22');
@@ -109,15 +108,5 @@ tools[2].trigger('click');
 assert.strictEqual(primary.count.textContent, 'Hiển thị 1–3 / 3');
 assert.strictEqual(primary.label.textContent, 'Nguồn OSV báo có finding');
 assert.deepStrictEqual(primary.columns.map(col => col.hidden), [true, true, false]);
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–13 / 13');
-separate.toolFilter.value = 'bandit'; separate.toolFilter.trigger('change');
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–6 / 6');
-separate.toolFilter.value = 'semgrep'; separate.toolFilter.trigger('change');
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–13 / 13');
-separate.search.value = 'file30.py'; separate.search.trigger('input');
-assert.strictEqual(separate.count.textContent, 'Hiển thị 1–1 / 1');
-separate.search.value = 'no-such-file'; separate.search.trigger('input');
-assert.strictEqual(separate.count.textContent, '0 kết quả');
-assert.strictEqual(separate.empty.hidden, false);
 """
     subprocess.run([shutil.which("node"), "-e", harness, str(script_path)], check=True, timeout=10)

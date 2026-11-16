@@ -336,6 +336,7 @@ html { scroll-behavior: smooth; }
 .sidebar-nav .nav-item[data-nav="findings"] .nav-glyph::before { content: "!"; font-size: 15px; }
 .sidebar-nav .nav-item[data-nav="notifications"] .nav-glyph::before { content: none; }
 .sidebar-nav .nav-item[data-nav="reports"] .nav-glyph::before { content: "▤"; font-size: 15px; }
+.sidebar-nav .nav-item[data-nav="assistant"] .nav-glyph::before { content: "✦"; font-size: 16px; }
 .sidebar-nav .nav-item[data-nav="project-new"] .nav-glyph::before { content: "+"; font-size: 20px; }
 .sidebar-nav .nav-item[data-nav="team"] .nav-glyph::before { content: "◫"; font-size: 19px; }
 .sidebar-nav .nav-item[data-nav="settings"] .nav-glyph::before { content: "⚙"; font-size: 16px; }

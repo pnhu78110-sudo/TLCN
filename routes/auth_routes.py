@@ -7,13 +7,12 @@ from flask import abort, flash, redirect, render_template, request, session as f
 from flask_login import current_user, login_required, login_user, logout_user
 from werkzeug.security import check_password_hash
 
-from core.auth import hash_password, verify_password
+from core.auth import PASSWORD_MAX_LENGTH, hash_password, password_policy_error, verify_password
 from services.email_service import EmailDeliveryError, send_password_reset_otp, send_verification_otp
 from models import EmailVerificationOTP, Project, Team, TeamMember, User
 
 
 MAX_EMAIL_LENGTH = 254
-MAX_PASSWORD_LENGTH = 256
 
 
 def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_data):
@@ -59,8 +58,20 @@ def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_da
                    .filter(TeamMember.user_id == current_user.id)
                    .order_by(Project.created_at.desc()).first())
         if not project:
-            return redirect(url_for("create_project"))
+            return redirect(url_for("empty_workspace"))
         return redirect(url_for("overview", project_id=project.id))
+
+    @app.route("/workspace")
+    @login_required
+    def empty_workspace():
+        """Show a neutral dashboard until the user voluntarily adds a project."""
+        db_session = session_factory()
+        project = (db_session.query(Project).join(TeamMember, TeamMember.team_id == Project.team_id)
+                   .filter(TeamMember.user_id == current_user.id)
+                   .order_by(Project.created_at.desc()).first())
+        if project:
+            return redirect(url_for("overview", project_id=project.id))
+        return render_template("empty_workspace.html")
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
@@ -68,7 +79,7 @@ def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_da
         if request.method == "POST":
             email = request.form.get("email", "").strip().lower()
             password = request.form.get("password", "")
-            if len(email) > MAX_EMAIL_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
+            if len(email) > MAX_EMAIL_LENGTH or len(password) > PASSWORD_MAX_LENGTH:
                 flash("Sai email hoặc mật khẩu.", "error")
                 return render_template("login.html"), 400
             if not rate_limit_or_abort("login", email, 8, 15 * 60):
@@ -98,8 +109,8 @@ def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_da
                 return render_template("register.html"), 429
             if len(name) < 2 or len(name) > 100 or len(email) > MAX_EMAIL_LENGTH or "@" not in email:
                 flash("Hãy nhập họ tên và email hợp lệ.", "error")
-            elif len(password) < 10 or len(password) > MAX_PASSWORD_LENGTH:
-                flash("Mật khẩu cần từ 10 đến 256 ký tự.", "error")
+            elif password_error := password_policy_error(password):
+                flash(password_error, "error")
             elif password != confirm_password:
                 flash("Xác nhận mật khẩu chưa khớp.", "error")
             else:
@@ -200,8 +211,10 @@ def register_auth_routes(app, session_factory, rate_limit_or_abort, seed_demo_da
             otp = (db_session.query(EmailVerificationOTP)
                    .filter_by(user_id=user.id if user else None, purpose="password_reset", used_at=None)
                    .order_by(EmailVerificationOTP.created_at.desc()).first())
-            if len(password) < 10 or len(password) > MAX_PASSWORD_LENGTH or password != confirm:
-                flash("Mật khẩu cần từ 10 đến 256 ký tự và phải khớp xác nhận.", "error")
+            if password_error := password_policy_error(password):
+                flash(password_error, "error")
+            elif password != confirm:
+                flash("Xác nhận mật khẩu chưa khớp.", "error")
             elif not otp or otp.expires_at < datetime.utcnow() or otp.attempts >= 5 or not check_password_hash(otp.code_hash, code):
                 if otp:
                     otp.attempts += 1

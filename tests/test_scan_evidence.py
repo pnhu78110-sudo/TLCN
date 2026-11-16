@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -10,7 +11,9 @@ import pytest
 from dast.dast_preflight import _OPENAPI_PROBE
 from repository.route_inventory import collect_route_candidates, compare_routes, rank_route_guidance
 from scanning.scan_inventory import build_inventory, scanner_evidence, initial_repository_count
-from scanning.severity_evidence import normalized_scanner_severity, osv_severity, severity_evidence, scanner_evidence_state
+from scanning.severity_evidence import (normalized_scanner_severity, osv_severity,
+                                        finding_admission_evidence, severity_evidence, scanner_evidence_receipt,
+                                        scanner_evidence_state)
 from scanning.pipeline import (_zap_openapi_import_summary, ScannerError, _scanner_result_list,
                       run_bandit, run_osv_scanner, run_semgrep)
 
@@ -31,6 +34,20 @@ def test_osv_vectors_are_attributed_only_to_ids_in_max_score_group():
     grade = severity_evidence(SimpleNamespace(tool="osv-scanner", raw_output=json.dumps(package)))
     assert len(grade["vectors"]) == 1 and "GHSA-a" in grade["vectors"][0]
     assert "GHSA-b" not in grade["vectors"][0]
+
+
+@pytest.mark.parametrize(("tool", "raw", "expected_source", "expected_result"), [
+    ("bandit", {"issue_severity": "HIGH"}, "issue_severity = HIGH", "HIGH → High"),
+    ("semgrep", {"extra": {"severity": "ERROR"}}, "extra.severity = ERROR", "ERROR → High"),
+    ("zap", {"alert": {"riskcode": "2"}}, "alert.riskcode = 2", "2 → Medium"),
+    ("osv-scanner", {"groups": [{"max_severity": 9.8, "ids": ["GHSA-demo"]}]},
+     "groups[].max_severity", "max(9.8) = 9.8 → Critical"),
+])
+def test_each_tool_exposes_the_raw_value_and_mapping_used_for_display_severity(
+        tool, raw, expected_source, expected_result):
+    grade = severity_evidence(SimpleNamespace(tool=tool, raw_output=json.dumps(raw)))
+    assert expected_source in grade["calculation"]["source"]
+    assert expected_result in grade["calculation"]["result"]
 
 
 def test_semgrep_critical_is_preserved_from_raw_scanner_output(tmp_path, monkeypatch):
@@ -118,6 +135,60 @@ def test_missing_or_mismatched_raw_output_is_not_evidence_backed():
                                raw_output=json.dumps({"extra": {"severity": "ERROR"}}))
     assert not scanner_evidence_state(missing)["source_present"]
     assert not scanner_evidence_state(mismatch)["severity_consistent"]
+
+
+def test_evidence_digest_detects_a_raw_record_changed_after_persistence():
+    original = json.dumps({"extra": {"severity": "ERROR"}})
+    finding = SimpleNamespace(
+        tool="semgrep", severity="high", raw_output=original,
+        evidence_sha256="0" * 64, rule_id="demo.rule",
+    )
+    state = scanner_evidence_state(finding)
+    assert state["digest_status"] == "mismatch"
+    assert not state["severity_consistent"]
+
+
+def test_evidence_receipt_redacts_raw_payload_but_keeps_verifiable_metadata():
+    raw = json.dumps({
+        "alert": {"riskcode": "2", "pluginId": "40012", "confidence": "Medium",
+                  "evidence": "secret=must-not-be-shown", "uri": "https://example.test/?token=no"},
+    })
+    finding = SimpleNamespace(
+        tool="zap", severity="medium", raw_output=raw, evidence_sha256=None,
+        rule_id="40012", title="Demo",
+    )
+    receipt = scanner_evidence_receipt(finding)
+    serialized = json.dumps(receipt)
+    assert receipt["recomputed_severity"] == "medium"
+    assert receipt["source_fields"]["riskcode"] == "2"
+    assert receipt["raw_output_sha256"]
+    assert "must-not-be-shown" not in serialized
+    assert "token=no" not in serialized
+
+
+def test_finding_admission_evidence_shows_the_four_recorded_checks():
+    run = SimpleNamespace(
+        scan_scope="code", scan_mode="full", repository_generation=7,
+        display_number=3,
+    )
+    raw = json.dumps({"check_id": "demo.rule", "extra": {"severity": "ERROR"}})
+    finding = SimpleNamespace(
+        tool="semgrep", severity="high", raw_output=raw,
+        evidence_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        rule_id="demo.rule", fingerprint="a" * 64, scan_run=run,
+    )
+
+    admission = finding_admission_evidence(
+        finding, current_repository_generation=7, current_dast_target=None,
+    )
+
+    assert admission["accepted"]
+    assert all(admission[key]["passed"] for key in ("raw", "identity", "scope", "severity"))
+    assert "Full Code Scan #3" in admission["scope"]["text"]
+    assert admission["raw"]["storage"] == "JSON output từ semgrep → finding #? · raw_output"
+    assert admission["raw"]["source_fields"] == [
+        ("check_id", "demo.rule"), ("extra.severity", "ERROR"),
+    ]
 
 
 def test_malformed_results_json_is_rejected_not_rendered_as_partial_findings():

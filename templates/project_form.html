@@ -21,7 +21,6 @@
         <label>Git repository URL<input name="repo_url" required placeholder="https://github.com/you/project.git" value="{{ '' if is_new else project.repo_url }}"><small class="sub">Hỗ trợ HTTPS hoặc SSH URL của Git repository.</small></label>
       </div>
       {% if not is_new %}
-      <div class="settings-note warning"><b>Đổi repository:</b> lịch sử cũ vẫn được giữ để audit, nhưng SentriAI tạo một thế hệ repository mới và không dùng lại route/inventory DAST của repository cũ.</div>
       <div class="settings-grid one-col compact-top">
         <label>GitHub PAT <span class="sub">(chỉ repository private; để trống để giữ token đã lưu)</span>
           <input type="password" name="github_token" autocomplete="new-password" placeholder="Chỉ cần cho private repository">
@@ -84,6 +83,12 @@
       {% if not is_new %}<span class="sub">Thay đổi chỉ có hiệu lực với các lượt quét bắt đầu sau khi lưu.</span>{% endif %}
     </div>
   </form>
+  {% if not is_new %}
+  <form method="post" action="{{ url_for('delete_project', project_id=project.id) }}" class="project-delete-form" onsubmit="return confirm('Xóa dự án và toàn bộ dữ liệu liên quan? Thao tác này không thể hoàn tác.');">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+    <button type="submit" class="project-delete-button">Xóa dự án</button>
+  </form>
+  {% endif %}
 </div>
 {% endblock %}
 
@@ -99,7 +104,8 @@
   .project-settings-form label{display:grid;gap:6px;color:var(--text);font-size:12px;font-weight:700}.project-settings-form label small{font-weight:400}.project-settings-form input,.project-settings-form select,.project-settings-form textarea{width:100%;box-sizing:border-box}.project-settings-form textarea{resize:vertical;line-height:1.45}
   .settings-description{margin:0 0 12px;line-height:1.55}.compact-top{margin-top:12px}.settings-note{margin-top:13px;padding:10px 11px;border:1px solid #dbeaf9;border-radius:8px;background:#f4f9ff;color:var(--text-dim);font-size:11.5px;line-height:1.55}.settings-note.warning{border-color:#f3d39d;background:#fff8e9;color:#9a6414}
   .settings-details{border-top:1px solid var(--border)}.settings-details>summary{list-style:none;display:flex;justify-content:space-between;gap:15px;align-items:center;padding:17px 0;cursor:pointer}.settings-details>summary::-webkit-details-marker{display:none}.settings-details>summary span:first-child{display:grid;gap:4px}.settings-details>summary b{font-size:14px}.settings-details>summary small{color:var(--muted);font-size:11px;font-weight:400}.settings-details[open]>summary{border-bottom:1px solid var(--border)}.settings-details-body{padding:16px 0 20px}.checkbox-row{display:flex!important;grid-template-columns:auto minmax(0,1fr);align-items:flex-start;gap:9px!important;margin-top:13px}.checkbox-row input{width:auto!important;margin:2px 0 0}.checkbox-row span{display:grid;gap:3px}.checkbox-row small{color:var(--muted);font-weight:400}.settings-callback{margin:13px 0 9px;overflow-wrap:anywhere}.settings-actions{display:flex;align-items:center;gap:12px;padding-top:20px;border-top:1px solid var(--border)}
-  @media(max-width:720px){.project-settings-form{padding:0 16px 18px}.settings-grid.two-col,.settings-grid.three-col{grid-template-columns:1fr}.settings-section-head,.settings-details>summary{align-items:flex-start;flex-direction:column}.settings-actions{align-items:flex-start;flex-direction:column}}
+  .project-delete-form{max-width:980px;padding:0 22px 22px;display:flex;justify-content:flex-end}.project-delete-button{border:1px solid #e3a4ab;border-radius:8px;background:#fff7f8;color:#b42332;font:700 12px inherit;padding:9px 12px;cursor:pointer}.project-delete-button:hover{background:#fff0f2}
+  @media(max-width:720px){.project-settings-form{padding:0 16px 18px}.project-delete-form{padding:0 16px 18px}.settings-grid.two-col,.settings-grid.three-col{grid-template-columns:1fr}.settings-section-head,.settings-details>summary{align-items:flex-start;flex-direction:column}.settings-actions{align-items:flex-start;flex-direction:column}}
 </style>
 <script>
   (() => {

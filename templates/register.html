@@ -1,1 +1,54 @@
-<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Tạo tài khoản · SentriAI</title><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="{{ url_for('static', filename='auth.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='auth-enhancements.css') }}"></head><body><main class="auth-shell"><section class="auth-hero"><a class="brand" href="{{ url_for('login') }}"><i></i>SentriAI</a><div class="hero-copy"><span class="eyebrow">SECURE DELIVERY, SIMPLIFIED</span><h1>Xây dựng nhanh.<br><em>Phát hành an tâm.</em></h1><p>Gom SAST, SCA, DAST và AI security assistant vào một không gian làm việc rõ ràng cho cả team.</p></div><div class="hero-stat"><strong>01</strong><span>nơi để theo dõi<br>security posture</span></div></section><section class="auth-panel"><div class="auth-card"><span class="step">BƯỚC 01 / 02</span><h2>Tạo workspace của bạn</h2><p class="muted">Chỉ mất một phút. Chúng tôi sẽ gửi mã xác nhận đến email của bạn.</p>{% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}<div class="notice {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}<form method="POST" class="auth-form"><label>Họ và tên<input name="name" required minlength="2" autocomplete="name" autofocus></label><label>Email công việc<input type="email" name="email" required autocomplete="email"></label><label>Mật khẩu <small>Tối thiểu 10 ký tự</small><span class="password-field"><input type="password" name="password" required minlength="10" autocomplete="new-password"><button type="button" class="password-toggle" data-password-toggle aria-label="Hiện mật khẩu">◉</button></span></label><label>Xác nhận mật khẩu<span class="password-field"><input type="password" name="confirm_password" required minlength="10" autocomplete="new-password"><button type="button" class="password-toggle" data-password-toggle aria-label="Hiện mật khẩu">◉</button></span></label><button type="submit">Tạo tài khoản <span>→</span></button></form><p class="switch">Đã có tài khoản? <a href="{{ url_for('login') }}">Đăng nhập</a></p></div></section></main><script src="{{ url_for('static', filename='password-toggle.js') }}"></script></body></html>
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tạo tài khoản · SentriAI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='auth.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='auth-enhancements.css') }}">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-hero">
+      <a class="brand" href="{{ url_for('login') }}"><i></i>SentriAI</a>
+      <div class="hero-copy">
+        <span class="eyebrow">SECURE DELIVERY, SIMPLIFIED</span>
+        <h1>Xây dựng nhanh.<br><em>Phát hành an tâm.</em></h1>
+        <p>Gom SAST, SCA, DAST và AI security assistant vào một không gian làm việc rõ ràng cho cả team.</p>
+      </div>
+      <div class="hero-stat"><strong>01</strong><span>nơi để theo dõi<br>security posture</span></div>
+    </section>
+    <section class="auth-panel">
+      <div class="auth-card">
+        <span class="step">BƯỚC 01 / 02</span>
+        <h2>Tạo workspace của bạn</h2>
+        <p class="muted">Chỉ mất một phút. Chúng tôi sẽ gửi mã xác nhận đến email của bạn.</p>
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% for category, message in messages %}<div class="notice {{ category }}">{{ message }}</div>{% endfor %}
+        {% endwith %}
+        <form method="POST" class="auth-form">
+          <label>Họ và tên<input name="name" required minlength="2" autocomplete="name" autofocus></label>
+          <label>Email công việc<input type="email" name="email" required autocomplete="email"></label>
+          <label>Mật khẩu <small>12–256 · Aa1!</small>
+            <span class="password-field"><input type="password" name="password" required minlength="12" maxlength="256" autocomplete="new-password" title="Gồm chữ hoa, chữ thường, số và ký hiệu đặc biệt" data-password-policy><button type="button" class="password-toggle" data-password-toggle aria-label="Hiện mật khẩu">◉</button></span>
+          </label>
+          <ul class="password-rules" data-password-feedback aria-live="polite">
+            <li data-password-rule="length">12–256 ký tự</li><li data-password-rule="lower">Chữ thường</li>
+            <li data-password-rule="upper">Chữ hoa</li><li data-password-rule="digit">Chữ số</li>
+            <li data-password-rule="special">Ký hiệu đặc biệt</li>
+          </ul>
+          <label>Xác nhận mật khẩu
+            <span class="password-field"><input type="password" name="confirm_password" required minlength="12" maxlength="256" autocomplete="new-password" data-password-confirmation><button type="button" class="password-toggle" data-password-toggle aria-label="Hiện mật khẩu">◉</button></span>
+          </label>
+          <button type="submit">Tạo tài khoản <span>→</span></button>
+        </form>
+        <p class="switch">Đã có tài khoản? <a href="{{ url_for('login') }}">Đăng nhập</a></p>
+      </div>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='password-toggle.js') }}"></script>
+  <script src="{{ url_for('static', filename='password-policy.js') }}"></script>
+</body>
+</html>

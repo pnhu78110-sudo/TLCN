@@ -8,11 +8,12 @@ request body never enter this module.
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from models import DastEndpointInventory
+from models import DastEndpointInventory, ScanRun
 
 
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
@@ -374,6 +375,91 @@ def clear_dast_endpoint_observations(session, project_id: int, repository_genera
             session.delete(record)
             cleared += 1
     return cleared
+
+
+def rebuild_endpoint_inventory_from_history(
+        session, project_id: int, repository_generation: int = 1,
+        *, target_snapshot: str | None = None, target: str | None = None,
+        extra_origin: str | None = None, excluded_run_ids: object = None) -> dict:
+    """Recreate the derived endpoint cache from scan runs that still exist.
+
+    Endpoint inventory is intentionally convenient crawl guidance, not an
+    independent source of truth.  A deleted run must therefore not leave its
+    URLs behind as seeds for a later DAST run.  This function removes the
+    cache for one repository generation and rebuilds it from the latest
+    remaining full Code Scan plus compatible remaining DAST discovery data.
+
+    ``target_snapshot`` is the raw project setting stored on a DAST run;
+    ``target`` is its Docker-reachable normalized equivalent used to validate
+    the sanitized discovery export.  Keeping both avoids mixing old targets
+    while still supporting localhost -> host.docker.internal translation.
+    Callers own the transaction.
+    """
+    excluded = {int(run_id) for run_id in (excluded_run_ids or []) if run_id is not None}
+    statuses = ("completed", "partial", "stopped")
+
+    query = session.query(ScanRun).filter(
+        ScanRun.project_id == project_id,
+        ScanRun.repository_generation == repository_generation,
+        ScanRun.status.in_(statuses),
+    )
+    if excluded:
+        query = query.filter(~ScanRun.id.in_(excluded))
+
+    # Delete the cache first. Source flags and first/last run ids are derived
+    # aggregates, so editing them in place cannot reliably remove provenance
+    # after an arbitrary scan in the middle of history disappears.
+    removed = (session.query(DastEndpointInventory)
+               .filter_by(project_id=project_id, repository_generation=repository_generation)
+               .delete(synchronize_session=False))
+
+    code_run = (query.filter(
+        ScanRun.scan_scope == "code",
+        ScanRun.scan_mode == "full",
+    ).order_by(ScanRun.created_at.desc(), ScanRun.id.desc()).first())
+    code_entries = 0
+    if code_run:
+        try:
+            coverage = json.loads(code_run.code_coverage_json or "{}")
+            code_entries = upsert_endpoint_entries(
+                session, project_id, entries_from_routes(coverage.get("routes", {})), code_run.id,
+                repository_generation,
+            )
+        except (TypeError, ValueError, AttributeError):
+            code_entries = 0
+
+    dast_runs_replayed = 0
+    dast_entries = 0
+    # No target means there is no safe way to decide whether historic URLs are
+    # in the current scope. Code routes above can still be rebuilt.
+    if target_snapshot and target:
+        dast_runs = (query.filter(
+            ScanRun.scan_scope == "dast",
+            ScanRun.dast_target_snapshot == target_snapshot,
+        ).order_by(ScanRun.created_at.asc(), ScanRun.id.asc()).all())
+        for run in dast_runs:
+            try:
+                discovery = json.loads(run.dast_discovery_json or "{}")
+                entries = entries_from_discovery(discovery, target, extra_origin)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not entries:
+                continue
+            dast_entries += upsert_endpoint_entries(
+                session, project_id, entries, run.id, repository_generation,
+            )
+            dast_runs_replayed += 1
+
+    refresh_endpoint_seed_safety(session, project_id, repository_generation)
+    session.flush()
+    return {
+        "removed": removed,
+        "code_run_id": code_run.id if code_run else None,
+        "code_entries": code_entries,
+        "dast_runs_replayed": dast_runs_replayed,
+        "dast_entries": dast_entries,
+        "total": endpoint_inventory_summary(session, project_id, repository_generation)["total"],
+    }
 
 
 def endpoint_inventory_summary(session, project_id: int, repository_generation: int = 1) -> dict:

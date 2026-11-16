@@ -184,7 +184,24 @@ Mở **Báo cáo** để xem Code Scan mới nhất cùng với DAST mới nhấ
 - **Tải PDF:** dùng để trình bày/nộp báo cáo.
 - **Tải .md:** dùng để chỉnh sửa thêm trong VS Code.
 
-## 7. Checklist trước khi bấm quét
+## 7. Quản lý lịch sử lượt quét
+
+Trong **Chi tiết lượt quét** hoặc bảng lịch sử, hệ thống có ba thao tác khác nhau. Chỉ Owner được xóa lịch sử; Member có thể yêu cầu dừng hoặc hủy theo quyền của project.
+
+| Thao tác | Dữ liệu được giữ | Ảnh hưởng đến dashboard, so sánh và DAST sau đó |
+|---|---|---|
+| **Dừng** | Giữ dữ liệu công cụ đã hoàn thành trước thời điểm dừng. Lượt có thể ở trạng thái `stopped`. | Không dùng lượt thiếu kết quả để kết luận finding cũ đã hết. Nếu có evidence hợp lệ, lịch sử vẫn xem được như một lượt chưa hoàn tất. |
+| **Hủy** | Giữ một dòng lịch sử kiểm toán, nhưng finding và kết quả đang chờ của lượt bị loại bỏ. | Không đưa vào dashboard, báo cáo, đối chiếu hay endpoint inventory. |
+| **Xóa một lượt** | Xóa vĩnh viễn lượt quét, finding và trạng thái tool phụ thuộc lượt đó. | Dashboard và so sánh tự dùng các lượt tương thích còn lại. Endpoint inventory được dựng lại từ lịch sử còn lại: URL/route chỉ có ở lượt đã xóa sẽ không được dùng làm seed DAST nữa. |
+| **Xóa toàn bộ lịch sử** | Xóa tất cả lượt quét và finding của project. | Xóa cả endpoint inventory dẫn đường vì không còn evidence scan để tái tạo. Lượt quét mới bắt đầu một lịch sử so sánh mới. |
+
+Khi xóa lượt Full Code Scan mới nhất, route tĩnh dẫn đường DAST sẽ quay về Full Code Scan còn lại gần nhất cùng repository generation; nếu không còn lượt phù hợp thì không dùng route code cũ. Khi xóa lượt DAST, chỉ dữ liệu khám phá của các lượt DAST còn lại có cùng target hiện tại mới được giữ làm seed. Token, cookie, query, header và request body không nằm trong inventory này.
+
+So sánh finding luôn được tính lại từ dữ liệu còn tồn tại: Code Scan chỉ so Full Scan cùng repository generation; DAST chỉ so lượt cùng profile và cấu hình target tương thích. Nếu xóa làm còn dưới hai lượt phù hợp, giao diện hiển thị chưa có lượt để đối chiếu. DAST không thấy lại alert không tự chứng minh finding đã được sửa.
+
+Số thứ tự `Run #` là nhãn hiển thị theo từng project, khác ID database. Khi xóa `Run #2`, lượt mới có thể dùng lại nhãn `#2`; finding, audit log và các liên kết nội bộ vẫn dùng ID riêng nên không bị gán nhầm sang lượt mới.
+
+## 8. Checklist trước khi bấm quét
 
 ### Code Scan
 

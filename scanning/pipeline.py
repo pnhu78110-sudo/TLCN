@@ -871,6 +871,8 @@ def _dast_seed_guidance(session, project_id, target, extra_origin=None, reposito
         "inventory_code_routes": 0, "inventory_not_observed_before": 0,
         "inventory_needs_manual_input_before": 0, "architecture_classification": None,
         "architecture_confidence": None, "architecture_client_spider_hint": False,
+        # Safe, path-only snapshot of the exact routes used for this run.
+        "seed_routes": [],
         "note": "Chỉ dùng GET không query/body từ endpoint inventory; không khôi phục phiên hoặc token ZAP cũ.",
     }
     latest_code = (session.query(ScanRun)
@@ -963,6 +965,21 @@ def _dast_seed_guidance(session, project_id, target, extra_origin=None, reposito
             metadata["from_code_routes"] += 1
             if (record.method, record.path) in priority_routes:
                 metadata["from_sast_priority_routes"] += 1
+        sources = []
+        if record.source_code:
+            sources.append("Route Code Scan")
+        if record.source_openapi:
+            sources.append("OpenAPI")
+        if record.source_dast:
+            sources.append("DAST trước")
+        metadata["seed_routes"].append({
+            "method": record.method,
+            "path": record.path,
+            "origin_scope": record.origin_scope,
+            "sources": sources or ["Inventory"],
+            "sast_priority": (record.method, record.path) in priority_routes,
+            "observed_by_zap": bool(record.observed_by_zap),
+        })
 
     summary = endpoint_inventory_summary(session, project_id, repository_generation)
     metadata["inventory_total"] = summary["total"]
@@ -1640,6 +1657,30 @@ def _write_auto_dast_plan(directory, target, spider_minutes, active_minutes, pro
     return path
 
 
+def _request_observation_from_plan(plan: dict) -> dict | None:
+    """Describe the safe discovery jobs included before the HAR export.
+
+    The HAR export is deliberately placed before Active Scan. Persisting this
+    small receipt lets the UI explain its method/path count without retaining
+    request headers, bodies, or URLs with query values.
+    """
+    steps = []
+    for job in plan.get("jobs", []):
+        if not isinstance(job, dict):
+            continue
+        kind = job.get("type")
+        parameters = job.get("parameters") if isinstance(job.get("parameters"), dict) else {}
+        if kind == "export" and parameters.get("type") == "har":
+            return {
+                "format": "har",
+                "captured_before": "active_scan",
+                "steps": steps,
+            }
+        if kind in {"requestor", "spider", "spiderClient", "spiderAjax", "openapi"} and kind not in steps:
+            steps.append(kind)
+    return None
+
+
 def _browser_auth_diagnostic(result, verify_url):
     """Keep fixed classifications only; never return ZAP output or request data."""
     output = (result.stdout or "") + "\n" + (result.stderr or "")
@@ -2107,6 +2148,27 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
                            "architecture_confidence", "architecture_client_spider_hint",
                            "total", "note"}
                 and isinstance(value, (int, str, type(None)))}
+    raw_seed_routes = (seed_guidance or {}).get("seed_routes")
+    if isinstance(raw_seed_routes, list):
+        safe_route_snapshot = []
+        for item in raw_seed_routes[:_DAST_SEED_LIMIT]:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            origin_scope = item.get("origin_scope")
+            sources = item.get("sources")
+            if (item.get("method") != "GET" or not isinstance(path, str) or not path.startswith("/")
+                    or "?" in path or "#" in path or origin_scope not in {"target", "extra", "auto"}
+                    or not isinstance(sources, list)):
+                continue
+            source_labels = [str(source)[:40] for source in sources if isinstance(source, str)][:3]
+            safe_route_snapshot.append({
+                "method": "GET", "path": path[:500], "origin_scope": origin_scope,
+                "sources": source_labels or ["Inventory"],
+                "sast_priority": bool(item.get("sast_priority")),
+                "observed_by_zap": bool(item.get("observed_by_zap")),
+            })
+        guidance["seed_routes"] = safe_route_snapshot
     if guidance:
         guidance["total"] = len(safe_seed_urls)
         if target_type == "openapi":
@@ -2380,6 +2442,9 @@ def run_zap_scan(target_url: str, profile: str = "baseline", auth: dict | None =
             if use_automation:
                 with open(plan_path, encoding="utf-8") as plan_file:
                     saved_plan = json.load(plan_file)
+                request_observation = _request_observation_from_plan(saved_plan)
+                if isinstance(discovery.get("requests"), dict) and request_observation:
+                    discovery["requests"]["observation"] = request_observation
                 for job in saved_plan.get("jobs", []):
                     kind = job.get("type")
                     if kind in {"spider", "spiderClient", "spiderAjax", "openapi", "requestor",
@@ -2783,6 +2848,7 @@ def run_full_scan(session, project, commit_hash: str = None, trigger: str = "man
                 line_number=item["line_number"],
                 rule_id=item["rule_id"],
                 raw_output=raw_output,
+                evidence_sha256=hashlib.sha256(raw_output.encode("utf-8")).hexdigest(),
                 code_snippet=snippet,
                 fingerprint=fingerprint,
                 occurrence_state="existing" if prior else "new",

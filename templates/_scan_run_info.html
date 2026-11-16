@@ -18,6 +18,8 @@
 {% if run.scan_scope == 'code' %}
   {% if run.code_coverage %}
     {% set coverage = run.code_coverage %}
+    {% set initial = coverage.get('initial_repository') %}
+    {% set scope_summary = coverage.get('sast_scope_summary') %}
     {% macro inventory_state(status) -%}
       {%- if status == 'tool ghi nhận file' or status == 'nguồn có finding được OSV ghi nhận' -%}recorded
       {%- elif status.startswith('tool bỏ qua:') or status == 'ngoài phạm vi SAST đã chọn' -%}not_scanned
@@ -41,19 +43,38 @@
     {% endmacro %}
     {% macro inventory_head() %}<thead><tr><th>File</th><th data-inventory-column="bandit">Bandit</th><th data-inventory-column="semgrep">Semgrep</th><th data-inventory-column="osv-scanner">OSV</th></tr></thead>{% endmacro %}
 
-    {% set non_applicable_tools = run.tool_runs|selectattr('status', 'equalto', 'not_applicable')|list %}
-    {% if non_applicable_tools %}
-    <section class="panel scan-section"><div class="scan-note"><strong>Tool không áp dụng cho repository này:</strong>
-      <ul>{% for tool_run in non_applicable_tools %}<li><strong>{{ tool_run.tool }}</strong>: {{ tool_run.error_message or 'Không có nguồn phù hợp cho công cụ.' }}</li>{% endfor %}</ul>
-      Đây không phải kết quả “không có lỗi”; công cụ còn lại vẫn chạy và kết quả của chúng được giữ riêng.
-    </div></section>
-    {% endif %}
+    <section class="panel scan-section scan-run-overview">
+      <div class="scan-section-head"><div><span class="scan-kicker">THỰC THI CODE SCAN</span><h3>Kết quả theo công cụ</h3></div></div>
+      <div class="scan-tool-overview-grid">
+        {% for tool_run in run.tool_runs %}
+        <article class="scan-tool-overview scan-tool-{{ tool_run.status }}">
+          <strong>{{ tool_run.tool }}</strong>
+          {% if tool_run.status == 'completed' %}
+            <span>Hoàn tất</span><small>{{ tool_run.finding_count }} finding do tool trả về</small>
+          {% elif tool_run.status == 'not_applicable' %}
+            <span>Không áp dụng</span><small>{{ tool_run.error_message or 'Không có nguồn phù hợp trong phạm vi scan.' }}</small>
+          {% elif tool_run.status == 'failed' %}
+            <span>Lỗi thực thi</span><small>{{ tool_run.error_message or 'Không có chẩn đoán an toàn được lưu.' }}</small>
+          {% elif tool_run.status == 'stopped' %}
+            <span>Đã dừng</span><small>{{ tool_run.error_message or 'Kết quả chỉ phản ánh dữ liệu đã được tool trả về.' }}</small>
+          {% else %}
+            <span>{{ tool_run.status|capitalize }}</span><small>{{ tool_run.finding_count }} finding đã ghi nhận đến thời điểm lưu</small>
+          {% endif %}
+        </article>
+        {% else %}<p class="scan-footnote">Lượt quét này chưa lưu trạng thái riêng theo từng tool.</p>{% endfor %}
+      </div>
+      <div class="scan-scope-brief">
+        <strong>{% if run.scan_mode == 'changed' %}Changed Scan{% else %}Full Code Scan{% endif %}</strong>
+        {% if run.scan_mode == 'changed' %} · chỉ phân tích các đường dẫn thay đổi đã được xác nhận; không dùng làm số liệu chuẩn toàn repository.
+        {% elif scope_summary %} · {{ scope_summary.eligible }} file thuộc phạm vi SAST sau khi áp dụng cấu hình loại trừ.
+        {% else %} · {{ coverage.total }} file có trong kiểm kê đã lưu của lượt này.{% endif %}
+      </div>
+    </section>
 
-    <section class="panel scan-section">
-      <div class="scan-section-head"><div><span class="scan-kicker">PHẠM VI CODE SCAN</span><h3>Tổng quan file trong repository</h3>
-        <p>Đếm file trong bản clone trước khi chạy các công cụ; không tính metadata .git và symlink.</p></div></div>
-      {% set initial = coverage.get('initial_repository') %}
-      {% set scope_summary = coverage.get('sast_scope_summary') %}
+    <details class="panel scan-section scan-detail-block">
+      <summary><span class="scan-kicker">PHẠM VI CODE SCAN</span><strong>Tổng quan file trong repository</strong></summary>
+      <div class="scan-detail-content">
+        <p>Đếm file trong bản clone trước khi chạy các công cụ; không tính metadata .git và symlink.</p>
       {% if coverage.get('scan_mode') == 'changed' %}<div class="scan-notice"><b>Lượt quét phần thay đổi:</b> tổng file bên dưới là bản repository tại đúng commit này; Bandit/Semgrep chỉ chạy các file/thư mục đã xác nhận. Lượt này không thay thế số liệu toàn project, route dẫn đường DAST hoặc đối chiếu finding new/fixed.</div>{% endif %}
       <div class="scan-summary-grid scan-file-summary">
         <div class="scan-summary"><span>TỔNG FILE REPO BAN ĐẦU</span>
@@ -70,18 +91,17 @@
       {% if initial and initial.incomplete %}<div class="scan-notice">Số file ban đầu là mức tối thiểu: quá giới hạn kiểm kê hoặc không đọc được một số thư mục.{% if initial.walk_error_count %} Số thư mục không đọc được: {{ initial.walk_error_count }}.{% endif %}</div>{% endif %}
       {% if initial and (initial.total != coverage.total or initial.incomplete or (scope_summary and scope_summary.walk_incomplete)) %}<div class="scan-note">Số ban đầu và số sau quét được đếm ở hai thời điểm; có thể khác nếu file thay đổi hoặc một lần kiểm kê không đầy đủ.</div>{% endif %}
       {% if scope_summary %}
-        <div class="scan-note">Tên thư mục loại trừ mặc định có trong cấu hình: {{ scope_summary.default_excluded_dirs|join(', ') if scope_summary.default_excluded_dirs else 'không có' }}. Đây là phân nhóm theo cấu hình SAST, không chứng minh từng tool đã bỏ qua; các pattern khác phụ thuộc cách hiểu của từng tool. OSV có phạm vi riêng và vẫn có thể kiểm tra dependency ở các file này.</div>
         {% if scope_summary.walk_incomplete %}<div class="scan-notice">Chưa thể kiểm kê đầy đủ vì đạt giới hạn hoặc không đọc được thư mục. Các số trên chỉ phản ánh phần đã kiểm kê.{% if scope_summary.walk_error_count %} Số thư mục không đọc được: {{ scope_summary.walk_error_count }}.{% endif %}</div>{% endif %}
       {% else %}
         <div class="scan-notice">Lượt quét này chưa lưu thống kê file loại trừ theo cấu hình. Cần quét Code Scan mới để tách chính xác theo cách kiểm kê hiện tại.</div>
       {% endif %}
-    </section>
-
-    <section class="panel scan-section" data-scan-table data-inventory-table data-inventory-mode="tool">
-      <div class="scan-section-head">
-        <div><span class="scan-kicker">CODE SCAN · SAST / SCA</span><h3>File theo từng công cụ</h3>
-          <p>Kiểm kê {{ coverage.total }} file. Chọn công cụ để xem file được ghi nhận và file công cụ đó báo lỗi phân tích / đọc.</p></div>
       </div>
+    </details>
+
+    <details class="panel scan-section scan-detail-block" data-scan-table data-inventory-table data-inventory-mode="tool">
+      <summary><span class="scan-kicker">DỮ LIỆU THEO CÔNG CỤ</span><strong>Dấu vết file và lỗi theo công cụ</strong></summary>
+      <div class="scan-detail-content">
+        <p>Kiểm kê {{ coverage.total }} file. Chọn công cụ để xem file có bản ghi từ tool và file tool đó báo lỗi phân tích / đọc.</p>
       {% if coverage.truncated %}<div class="scan-notice">Danh sách có giới hạn; bộ lọc chỉ áp dụng cho các file được lưu. Số kết quả có thể ít hơn thống kê và phần kiểm kê có thể chưa bao gồm toàn bộ file.</div>{% endif %}
       <div class="scan-note">“Tool ghi nhận file” dựa trên dữ liệu công cụ cung cấp, không đảm bảo mọi quy tắc đã chạy thành công. Với OSV, chỉ có danh sách nguồn có finding, không phải toàn bộ file đã được kiểm tra.</div>
       <div class="scan-inventory-heading"><strong>Chọn công cụ</strong></div>
@@ -117,44 +137,14 @@
       </table></div>
       <div class="scan-empty" data-table-empty hidden>Không có file khớp tìm kiếm.</div>
       <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
-      <p class="scan-footnote">Lỗi phân tích / đọc là công cụ báo gặp vấn đề khi xử lý file; không đồng nghĩa với phát hiện lỗ hổng. Công cụ khác vẫn có thể xử lý file đó. Chi tiết lấy từ công cụ, hiển thị tối đa 3 thông báo cho mỗi file và công cụ; một số thông tin nhạy cảm được che.</p>
-    </section>
+      </div>
+    </details>
 
-    {% set unresolved = namespace(count=0) %}
-    {% for file in coverage.files %}
-      {% set bandit_state = inventory_state(file.status['bandit']) %}
-      {% set semgrep_state = inventory_state(file.status['semgrep']) %}
-      {% if file.get('sast_scope_group') in [none, 'eligible'] and (bandit_state == 'unknown' or semgrep_state == 'unknown') %}
-        {% set unresolved.count = unresolved.count + 1 %}
-      {% endif %}
-    {% endfor %}
-    {% if unresolved.count %}
-    <section class="panel scan-section" data-scan-table data-inventory-table data-inventory-mode="unrecorded">
-      <div class="scan-section-head"><div><span class="scan-kicker">ĐỐI CHIẾU THEO CÔNG CỤ</span>
-        <h3>File cần kiểm tra thêm</h3>
-        <p>{{ unresolved.count }} file trong phạm vi SAST có Bandit hoặc Semgrep chưa lưu được trạng thái riêng.</p></div>
-      </div>
-      <div class="scan-note">Đây không phải bảng file đã quét lần nữa: chỉ liệt kê trường hợp SAST chưa có bằng chứng trạng thái. Không đưa OSV vào đối chiếu này vì OSV không cung cấp danh sách đầy đủ file dependency đã kiểm tra.{% if coverage.truncated %} Danh sách bị giới hạn, không phản ánh toàn bộ repository.{% endif %}</div>
-      <div class="scan-toolbar" data-table-controls hidden>
-        <label>Tìm file <input type="search" data-table-search placeholder="Nhập tên hoặc đường dẫn file"></label>
-        <label>Công cụ <select data-inventory-tool-filter><option value="all">Bandit hoặc Semgrep</option><option value="bandit">Bandit</option><option value="semgrep">Semgrep</option></select></label>
-      </div>
-      <div class="scan-table-wrap"><table class="scan-table">
-        {{ inventory_head() }}<tbody>
-          {% for file in coverage.files %}
-            {% if file.get('sast_scope_group') in [none, 'eligible'] and (inventory_state(file.status['bandit']) == 'unknown' or inventory_state(file.status['semgrep']) == 'unknown') %}{{ inventory_row(file) }}{% endif %}
-          {% endfor %}
-        </tbody>
-      </table></div>
-      <div class="scan-empty" data-table-empty hidden>Không có file khớp bộ lọc.</div>
-      <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
-      <p class="scan-footnote">Kiểm kê không bao gồm .git và symlink.{% if coverage.excludes %} Mẫu loại trừ cấu hình: {{ coverage.excludes|join(', ') }}.{% endif %}{% if coverage.routes %} Ứng viên route tĩnh: {{ coverage.routes['items']|length }}. {{ coverage.routes.notice }}{% if coverage.routes.truncated %} Danh sách bị giới hạn.{% endif %}{% endif %}</p>
-    </section>
-    {% endif %}
     {% if coverage.get('sast_scope_summary') %}
-    <section class="panel scan-section" data-scan-table>
-      <div class="scan-section-head"><div><span class="scan-kicker">PHẠM VI SAST</span><h3>File theo cấu hình loại trừ hoặc ngoài phạm vi</h3>
-        <p>Danh sách dưới đây tách riêng khỏi phần file cần kiểm tra. Các trạng thái thực tế vẫn được ghi nhận riêng cho từng tool ở phần trên.</p></div></div>
+    <details class="panel scan-section scan-detail-block" data-scan-table>
+      <summary><span class="scan-kicker">NGOÀI PHẠM VI</span><strong>File bị loại theo cấu hình SAST</strong></summary>
+      <div class="scan-detail-content">
+        <p>Danh sách này mô tả phạm vi cấu hình, không thay thế trạng thái riêng của từng tool.</p>
       <div class="scan-toolbar" data-table-controls hidden><label>Tìm file <input type="search" data-table-search placeholder="Nhập tên hoặc đường dẫn file"></label></div>
       <div class="scan-table-wrap"><table class="scan-table"><thead><tr><th>File</th><th>Phân nhóm theo cấu hình SAST</th></tr></thead><tbody>
         {% for file in coverage.files if file.get('sast_scope_group') in ['default_excluded', 'outside_scope'] %}
@@ -163,92 +153,138 @@
       </tbody></table></div>
       <div class="scan-empty" data-table-empty hidden>Không có file khớp tìm kiếm.</div>
       <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
-      {% if coverage.truncated %}<p class="scan-footnote">Danh sách chỉ chứa những file được lưu; số file có thể ít hơn thống kê phía trên.</p>{% endif %}
-    </section>
+        {% if coverage.truncated %}<p class="scan-footnote">Danh sách chỉ chứa những file được lưu; số file có thể ít hơn thống kê phía trên.</p>{% endif %}
+      </div>
+    </details>
     {% endif %}
   {% else %}
     <section class="panel scan-section"><h3>Chưa có kiểm kê file</h3><p>Lần quét này chưa lưu kiểm kê file. Không thể xác định lại chính xác file nào đã hoặc chưa được phân tích; cần chạy một lượt Code Scan mới để thu thập bằng chứng.</p></section>
   {% endif %}
 {% elif run.scan_scope == 'dast' %}
   {% if run.dast_discovery %}
-  <div class="scan-summary-grid">
-    <div class="scan-summary"><span>FINDING ĐÃ CHUẨN HOÁ</span><strong>{{ run.dast_summary_findings|length }}</strong><small>{{ run.dast_finding_counts.security }} rủi ro bảo mật · {{ run.dast_finding_counts.informational }} thông tin{% if run.dast_finding_counts.unknown %} · {{ run.dast_finding_counts.unknown }} chưa xác định{% endif %}{% if run.evidence_findings|length != run.dast_summary_findings|length %} · {{ run.evidence_findings|length }} evidence ZAP{% endif %}{% if run.unverified_finding_count %} · loại {{ run.unverified_finding_count }} thiếu evidence{% endif %}</small></div>
-    <div class="scan-summary"><span>URL ĐÃ GHI NHẬN</span><strong>{{ run.dast_discovery.total }}</strong><small>Trong phạm vi, trước Active</small></div>
-    <div class="scan-summary"><span>REQUEST ĐÃ QUAN SÁT</span><strong>{{ run.dast_discovery.requests.total if run.dast_discovery.get('requests') else '—' }}</strong><small>Method + đường dẫn trước Active</small></div>
-  </div>
+  {% set zap_tool_runs = run.tool_runs|selectattr('tool', 'equalto', 'zap')|list %}
+  {% set raw_alert_count = zap_tool_runs|sum(attribute='finding_count') if zap_tool_runs else none %}
+  {% set origin_count = run.dast_discovery.origins|length if run.dast_discovery.get('origins') else 0 %}
+  <section class="panel scan-section scan-run-overview">
+    <div class="scan-section-head"><div><span class="scan-kicker">DỮ LIỆU TỪ LƯỢT DAST</span><h3>Khám phá và kết quả ZAP</h3>
+      <p>URL và request là dữ liệu của bước khám phá; alert thô là bản ghi ZAP trả về; finding là kết quả đã loại trùng lặp theo quy tắc xác định.</p></div></div>
+    <div class="scan-summary-grid scan-dast-summary-grid">
+      <div class="scan-summary"><span>ĐỊA CHỈ GỐC TRONG PHẠM VI</span><strong>{{ origin_count }}</strong><small>Scheme + host + cổng được ZAP ghi nhận</small></div>
+      <div class="scan-summary"><span>URL ZAP GHI NHẬN</span><strong>{{ run.dast_discovery.total }}</strong><small>URL trong scope ở bước khám phá</small></div>
+      <div class="scan-summary"><span>ALERT THÔ TỪ ZAP</span><strong>{{ raw_alert_count if raw_alert_count is not none else 'Chưa lưu' }}</strong><small>Bản ghi alert trong output của ZAP</small></div>
+      <div class="scan-summary"><span>FINDING SAU GỘP</span><strong>{{ run.dast_summary_findings|length }}</strong><small>{{ run.dast_finding_counts.security }} rủi ro bảo mật · {{ run.dast_finding_counts.informational }} thông tin{% if run.dast_finding_counts.unknown %} · {{ run.dast_finding_counts.unknown }} chưa xác định{% endif %}</small></div>
+    </div>
+    <details class="scan-disclosure">
+      <summary>Quy tắc gộp alert ZAP thành finding</summary>
+      <p>Alert có cùng rule/plugin, HTTP method, đường dẫn đã chuẩn hoá và tên tham số được nhận diện là cùng một finding. Giá trị query và fragment không đi vào mã định danh.</p>
+      <ul class="scan-rule-list"><li>Cảnh báo cấu hình HTTP/header lặp trên nhiều URL chỉ được gộp khi cùng rule, tiêu đề và địa chỉ gốc.</li><li>Một số rule có marker an toàn được gộp hẹp theo tên cookie, origin script ngoài hoặc chữ ký lỗi máy chủ.</li><li>Các alert theo vị trí như injection, CSRF, redirect hoặc đường dẫn khác vẫn được tách riêng.</li><li>Alert gốc liên quan vẫn được lưu trong evidence của finding để truy vết.</li></ul>
+    </details>
+  </section>
   {% endif %}
 
   {% if run.dast_discovery and run.dast_discovery.get('recoverable_xml_prolog_warnings') %}
   <div class="scan-note">ZAP đã bỏ qua {{ run.dast_discovery.recoverable_xml_prolog_warnings }} phản hồi bị parser XML từ chối; các job crawler và báo cáo vẫn đã hoàn tất. Các phản hồi đó không được coi là đã phân tích đầy đủ.</div>
   {% endif %}
 
+  {% if run.dast_discovery %}
+    {% set observed_request_data = run.dast_discovery.get('requests', {}) %}
+    {% set observed_steps = observed_request_data.get('observation', {}).get('steps', []) if observed_request_data else [] %}
+    <section class="panel scan-section scan-run-overview">
+      <div class="scan-section-head"><div><span class="scan-kicker">QUÁ TRÌNH QUÉT</span><h3>Lượt quét đã thực hiện gì?</h3></div></div>
+      <div class="scan-phase-grid">
+        <article class="scan-phase"><strong>Tìm đường dẫn</strong><span>{{ run.dast_discovery.total }} URL</span><small>ZAP duyệt website để tìm đường dẫn trong phạm vi quét.</small></article>
+        <article class="scan-phase"><strong>Yêu cầu đã ghi nhận</strong><span>{{ observed_request_data.get('total', 'Chưa lưu') }} request</span><small>Các request khác nhau ZAP thấy được khi khám phá.</small></article>
+        <article class="scan-phase"><strong>Cách quét</strong><span>{% if run.scan_profile == 'active' %}Quét chủ động{% else %}Quét thụ động{% endif %}</span><small>{% if run.scan_profile == 'active' %}Gửi payload kiểm thử{% else %}Phân tích phản hồi đã có{% endif %}</small></article>
+        <article class="scan-phase"><strong>Kết quả ZAP</strong><span>{% if run.status == 'completed' %}Đã lưu{% else %}{{ run.status|capitalize }}{% endif %}</span><small>Dùng để tổng hợp finding của lượt quét.</small></article>
+      </div>
+    </section>
+  {% endif %}
+
   {% if run.dast_discovery and run.dast_discovery.scan_guidance %}{% set guidance = run.dast_discovery.scan_guidance %}
-    <section class="panel scan-section">
-      <div class="scan-section-head"><div><span class="scan-kicker">DẪN ĐƯỜNG LƯỢT QUÉT</span><h3>Dùng endpoint inventory của project</h3>
-        <p>{{ guidance.total }} URL GET an toàn đã được đưa vào phiên ZAP mới trước bước khám phá. Inventory gộp route tĩnh từ Code Scan và URL ZAP từng quan sát; đây không phải tiếp tục phiên ZAP cũ và không tự khôi phục token/phiên đăng nhập.</p></div></div>
+    <details class="panel scan-section scan-detail-block">
+      <summary><span class="scan-kicker">NGUỒN URL DẪN ĐƯỜNG</span><strong>{{ guidance.total }} URL GET dùng trước crawler</strong></summary>
+      <div class="scan-detail-content">
+        <p>Danh sách gồm route tĩnh từ Code Scan và URL ZAP từng quan sát; crawler vẫn tự tìm thêm URL trong lượt quét.</p>
       <div class="scan-summary-grid">
         <div class="scan-summary"><span>TỪ DAST TRƯỚC</span><strong>{{ (guidance.from_previous_dast or 0) + (guidance.from_previous_discovered_urls or 0) }}</strong><small>{% if guidance.previous_dast_run_id %}Từ lượt #{{ run.display_number_for(guidance.previous_dast_run_id) }}{% if guidance.from_previous_discovered_urls %} · site tree{% endif %}{% else %}Chưa có lượt tương thích{% endif %}</small></div>
         <div class="scan-summary"><span>TỪ ROUTE CODE</span><strong>{{ guidance.from_code_routes or 0 }}</strong><small>{% if guidance.code_run_id %}Từ Code Scan #{{ run.display_number_for(guidance.code_run_id) }}{% else %}Chưa có danh sách route{% endif %}</small></div>
         <div class="scan-summary"><span>ƯU TIÊN SAST</span><strong>{{ guidance.from_sast_priority_routes or 0 }}</strong><small>Route cùng file có finding SAST</small></div>
       </div>
-      {% if guidance.inventory_total is not none %}<div class="scan-note"><strong>Inventory tại thời điểm quét:</strong> {{ guidance.inventory_total }} endpoint đã lưu · {{ guidance.inventory_observed_by_zap or 0 }} từng được ZAP quan sát · {{ guidance.inventory_code_routes or 0 }} từ route code. Chỉ URL GET phù hợp phạm vi hiện tại mới trở thành seed.</div>{% endif %}
-      {% if guidance.discarded_malformed_inventory_paths %}<div class="scan-note"><strong>Đã làm sạch inventory:</strong> bỏ {{ guidance.discarded_malformed_inventory_paths }} đường dẫn cache lỗi do phiên bản cũ ghép lặp base path. Không xóa route Code Scan hay lịch sử scan.</div>{% endif %}
-      {% if guidance.guided_fast %}<div class="scan-note"><strong>Quét có dẫn đường:</strong> giữ một crawler phù hợp để tiết kiệm thời gian nhưng vẫn khám phá URL mới; dữ liệu cũ chỉ là điểm bắt đầu. Lượt đầu hoặc khi không có URL dẫn đường sẽ dùng khám phá đầy đủ hơn.</div>{% endif %}
-      <div class="scan-note"><strong>Giới hạn an toàn:</strong> chỉ dùng tối đa {{ guidance.limit }} URL GET, bỏ query/body, route động và đường dẫn có tên thao tác nguy hiểm. Hệ thống vẫn chạy khám phá mới để tránh tin hoàn toàn vào dữ liệu cũ.</div>
-    </section>
+      {% if guidance.seed_routes %}
+      <div class="scan-section-head" style="margin-top:20px"><div><h3 style="font-size:16px">Route dùng làm điểm bắt đầu</h3><p>{{ guidance.seed_routes|length }} route GET đã được đưa vào ZAP trước crawler.</p></div></div>
+      <div class="scan-toolbar" data-table-controls hidden><label>Tìm route <input type="search" data-table-search placeholder="Nhập đường dẫn hoặc nguồn"></label></div>
+      <div class="scan-table-wrap"><table class="scan-table"><thead><tr><th>Method</th><th>Route</th><th>Nguồn dẫn đường</th><th>Trạng thái trước quét</th></tr></thead><tbody>
+        {% for seed in guidance.seed_routes %}
+        <tr data-table-row><td><span class="tool-tag">{{ seed.method }}</span></td><td class="scan-path">{{ seed.path }}</td><td>{{ seed.sources|join(' · ') }}{% if seed.sast_priority %}<small class="sub"> · Ưu tiên SAST</small>{% endif %}</td><td>{% if seed.observed_by_zap %}Đã từng được ZAP quan sát{% else %}Chưa được ZAP quan sát{% endif %}</td></tr>
+        {% endfor %}
+      </tbody></table></div>
+      <div class="scan-empty" data-table-empty hidden>Không có route khớp tìm kiếm.</div>
+      <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
+      {% else %}
+      <p class="scan-footnote">Lượt cũ chỉ lưu số lượng route dẫn đường, chưa lưu danh sách route cụ thể. Chạy lượt DAST mới để có bảng truy vết này.</p>
+      {% endif %}
+      </div>
+    </details>
   {% endif %}
 
-  {% if run.route_comparison is not none %}
-    {% set ns = namespace(seen=0, missing=0, uncertain=0) %}
-    {% for route in run.route_comparison %}
-      {% if route.comparison == 'có request cùng method/path' %}{% set ns.seen = ns.seen + 1 %}
-      {% elif route.comparison == 'chưa thấy request cùng method/path' %}{% set ns.missing = ns.missing + 1 %}
-      {% else %}{% set ns.uncertain = ns.uncertain + 1 %}{% endif %}
-    {% endfor %}
-    <section class="panel scan-section" data-scan-table>
-      <div class="scan-section-head">
-        <div><span class="scan-kicker">ĐỘ PHỦ THAM KHẢO</span><h3>Đối chiếu {{ run.route_comparison|length }} ứng viên route</h3>
-          <p>So với danh sách trích từ Code Scan #{{ run.display_number_for(run.route_source_id) }} và request ZAP quan sát trước Active.</p></div>
-      </div>
-      <div class="scan-note"><strong>Lưu ý:</strong> Đây là đối chiếu ước lượng theo method và đường dẫn, không xét origin. “Đã thấy” không chứng minh đã Active Scan; “chưa thấy” không khẳng định chưa được quét. Route động, prefix và phiên bản code triển khai có thể khác.{% if run.route_catalog_truncated %} Danh sách route từ code bị giới hạn.{% endif %}</div>
-      <div class="scan-summary-grid scan-route-counts">
-        <div class="scan-summary"><span>ĐÃ THẤY REQUEST TƯƠNG ỨNG</span><strong>{{ ns.seen }}</strong><small>Trùng method và đường dẫn</small></div>
-        <div class="scan-summary"><span>CHƯA THẤY REQUEST TƯƠNG ỨNG</span><strong>{{ ns.missing }}</strong><small>Cần kiểm tra thêm</small></div>
-        <div class="scan-summary"><span>CHƯA THỂ ĐỐI CHIẾU</span><strong>{{ ns.uncertain }}</strong><small>Ví dụ route động hoặc thiếu prefix</small></div>
-      </div>
-      <div class="scan-toolbar" data-table-controls hidden>
-        <label>Tìm route <input type="search" data-table-search placeholder="Nhập đường dẫn, method hoặc file"></label>
-        <label>Trạng thái <select data-table-filter>
-          <option value="all">Tất cả trạng thái</option><option value="missing">Chưa thấy request</option>
-          <option value="seen">Đã thấy request</option><option value="uncertain">Chưa thể đối chiếu</option>
-        </select></label>
-      </div>
+  {% if run.dast_profile_comparison %}{% set profile = run.dast_profile_comparison %}
+    <details class="panel scan-section" style="padding:14px 16px">
+      <summary>So sánh Baseline #{{ profile.baseline.run.display_number }} và Active #{{ profile.active.run.display_number }}</summary>
+      <p class="sub" style="margin:9px 0">Hai lượt có cùng target snapshot và cùng phiên bản repository. Đây là so sánh giữa hai profile, không phải kết luận độ phủ, lỗi mới hay lỗi đã sửa.</p>
       <div class="scan-table-wrap"><table class="scan-table">
-        <thead><tr><th>Method</th><th>Đường dẫn</th><th>Đối chiếu</th><th>Vị trí trong code</th></tr></thead>
+        <thead><tr><th>Hạng mục</th><th>Baseline #{{ profile.baseline.run.display_number }}</th><th>Active #{{ profile.active.run.display_number }}</th></tr></thead>
         <tbody>
-          {% for route in run.route_comparison %}
-            {% set state = 'seen' if route.comparison == 'có request cùng method/path' else 'missing' if route.comparison == 'chưa thấy request cùng method/path' else 'uncertain' %}
-            <tr data-table-row data-table-state="{{ state }}">
-              <td><span class="scan-method">{{ route.method }}</span></td>
-              <td class="scan-path">{{ route.path }}</td>
-              <td><span class="scan-badge {{ state }}">{{ 'Đã thấy request' if state == 'seen' else 'Chưa thấy request' if state == 'missing' else 'Chưa thể đối chiếu' }}</span>{% if route.review_priority %}<br><span class="scan-priority">Ưu tiên xem · cùng file có finding SAST</span>{% elif route.same_file_as_sast %}<br><span class="scan-priority">Cùng file có finding SAST</span>{% endif %}</td>
-              <td><span class="scan-path scan-source">{{ route.file }}:{{ route.line }}</span><details class="scan-row-note"><summary>Ghi chú</summary><span>{{ route.note }}{% if state == 'uncertain' %} · {{ route.comparison }}{% endif %}</span></details></td>
-            </tr>
-          {% else %}<tr><td colspan="4">Không có ứng viên route để đối chiếu.</td></tr>{% endfor %}
+          <tr><td>Thời điểm</td><td>{{ profile.baseline.run.created_at|vn_time }}</td><td>{{ profile.active.run.created_at|vn_time }}</td></tr>
+          <tr><td>Thời lượng</td><td>{{ profile.baseline.run|scan_duration }}</td><td>{{ profile.active.run|scan_duration }}</td></tr>
+          <tr><td>URL ZAP khám phá</td><td>{{ profile.baseline.urls if profile.baseline.urls is not none else 'Không lưu' }}</td><td>{{ profile.active.urls if profile.active.urls is not none else 'Không lưu' }}</td></tr>
+          <tr><td>Request quan sát trước Active</td><td>{{ profile.baseline.requests if profile.baseline.requests is not none else 'Không lưu' }}</td><td>{{ profile.active.requests if profile.active.requests is not none else 'Không lưu' }}</td></tr>
+          <tr><td>Evidence ZAP</td><td>{{ profile.baseline.evidence_count }}</td><td>{{ profile.active.evidence_count }}</td></tr>
+          <tr><td>Finding sau gộp</td><td>{{ profile.baseline.finding_count }}</td><td>{{ profile.active.finding_count }}</td></tr>
+          <tr><td>Mức độ</td><td>High {{ profile.baseline.severity.high }} · Medium {{ profile.baseline.severity.medium }} · Low {{ profile.baseline.severity.low }} · Info {{ profile.baseline.severity.informational }}</td><td>High {{ profile.active.severity.high }} · Medium {{ profile.active.severity.medium }} · Low {{ profile.active.severity.low }} · Info {{ profile.active.severity.informational }}</td></tr>
         </tbody>
       </table></div>
-      <div class="scan-empty" data-table-empty hidden>Không có route khớp bộ lọc.</div>
-      <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
-      <p class="scan-footnote">“Cùng file có finding SAST” chỉ là gợi ý, không chứng minh finding nằm trong route. GET tĩnh, an toàn và chưa được ZAP quan sát có thể được đưa vào endpoint inventory để làm seed cho lượt DAST sau; các route ghi/động vẫn không tự gửi request.</p>
-    </section>
-  {% elif run.dast_discovery %}
-    <section class="panel scan-section"><h3>Chưa có bảng đối chiếu route</h3><p>Chưa có đủ dữ liệu route từ Code Scan và danh sách request trước Active để đối chiếu. Điều này không có nghĩa là đã quét hết hoặc chưa quét.</p></section>
+      <div class="scan-summary-grid" style="margin-top:12px">
+        <div class="scan-summary"><span>CÓ Ở CẢ HAI</span><strong>{{ profile.shared }}</strong><small>Cùng fingerprint sau gộp</small></div>
+        <div class="scan-summary"><span>CHỈ BASELINE</span><strong>{{ profile.baseline_only_total }}</strong><small>Chỉ xuất hiện ở profile Baseline</small></div>
+        <div class="scan-summary"><span>CHỈ ACTIVE</span><strong>{{ profile.active_only_total }}</strong><small>Chỉ xuất hiện ở profile Active</small></div>
+      </div>
+      {% if profile.baseline_only_findings or profile.active_only_findings %}
+      <div class="scan-table-wrap" style="margin-top:12px"><table class="scan-table">
+        <thead><tr><th>Chỉ có ở profile</th><th>Finding và URL evidence</th><th>Mức độ</th><th>Rule</th><th></th></tr></thead>
+        <tbody>
+          {% for finding in profile.baseline_only_findings %}
+          <tr>
+            <td><span class="scan-badge uncertain">Baseline</span></td>
+            <td>{{ finding.title }}{% if finding.file_path %}<br><small class="sub mono">{{ finding.file_path }}</small>{% endif %}</td>
+            <td>{{ finding.severity|capitalize }}</td>
+            <td>{{ finding.rule_id or 'Không rõ' }}</td>
+            <td><a class="sub" href="{{ url_for('finding_detail', project_id=project.id, finding_id=finding.id) }}">Mở finding</a></td>
+          </tr>
+          {% endfor %}
+          {% for finding in profile.active_only_findings %}
+          <tr>
+            <td><span class="scan-badge seen">Active</span></td>
+            <td>{{ finding.title }}{% if finding.file_path %}<br><small class="sub mono">{{ finding.file_path }}</small>{% endif %}</td>
+            <td>{{ finding.severity|capitalize }}</td>
+            <td>{{ finding.rule_id or 'Không rõ' }}</td>
+            <td><a class="sub" href="{{ url_for('finding_detail', project_id=project.id, finding_id=finding.id) }}">Mở finding</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table></div>
+      {% if profile.baseline_only_total > 20 or profile.active_only_total > 20 %}
+      <p class="scan-footnote">Mỗi nhóm hiển thị tối đa 20 finding; tổng số ở phía trên vẫn là số đầy đủ.</p>
+      {% endif %}
+      {% endif %}
+      <p class="scan-footnote">“Chỉ Active” phản ánh Active có gửi payload kiểm thử; “chỉ Baseline” hoặc “không thấy lại” không tự chứng minh profile kia bỏ sót hay lỗi đã được sửa.</p>
+    </details>
   {% endif %}
 
   {% if run.dast_finding_comparison %}
     {% set diff = run.dast_finding_comparison %}
-    <section class="panel scan-section">
-      <div class="scan-section-head"><div><span class="scan-kicker">SO SÁNH KẾT QUẢ</span><h3>So finding với lượt #{{ run.display_number_for(diff.previous_run_id) }}: {{ diff.shared }} trùng · +{{ diff.added_total }} / -{{ diff.missing_total }}</h3><p>Dựa trên mã định danh của finding sau gộp.</p></div></div>
+    <details class="panel scan-section" style="padding:14px 16px">
+      <summary>Thay đổi so với lượt #{{ run.display_number_for(diff.previous_run_id) }} cùng profile</summary>
+      <p class="sub" style="margin:9px 0">Mã định danh sau gộp: {{ diff.shared }} trùng · +{{ diff.added_total }} / -{{ diff.missing_total }}. Đây là so sánh theo thời điểm trong cùng profile, khác với so sánh Baseline–Active ở trên.</p>
       <div class="scan-summary-grid">
         <div class="scan-summary"><span>TRÙNG MÃ ĐỊNH DANH</span><strong>{{ diff.shared }}</strong><small>Không bảo đảm bằng chứng giống hệt</small></div>
         <div class="scan-summary"><span>XUẤT HIỆN THÊM</span><strong>{{ diff.added_total }}</strong><small>{{ diff.added_counts.security }} bảo mật · {{ diff.added_counts.informational }} thông tin · {{ diff.added_counts.unknown }} chưa xác định</small></div>
@@ -261,12 +297,14 @@
         {% for finding in diff.missing %}<tr><td><span class="scan-badge uncertain">Không thấy lại</span></td><td>{{ finding.title }}</td><td>{{ finding.severity }}</td><td>{{ finding.rule_id or 'Không rõ' }}</td></tr>{% endfor %}
         </tbody></table></div>{% endif %}
       {% if diff.added_total > 20 or diff.missing_total > 20 %}<p class="scan-footnote">Chỉ hiện tối đa 20 mục mỗi nhóm. Xem bảng finding để kiểm tra thêm.</p>{% endif %}
-    </section>
+    </details>
   {% endif %}
 
   {% if run.dast_discovery %}
-    <section class="panel scan-section">
-      <div class="scan-section-head"><div><span class="scan-kicker">DỮ LIỆU KHÁM PHÁ</span><h3>Phạm vi đã ghi nhận</h3><p>Số URL/request quan sát được không phải tổng số đã kiểm thử hay toàn bộ endpoint của ứng dụng.</p></div></div>
+    <details class="panel scan-section scan-detail-block">
+      <summary><span class="scan-kicker">DỮ LIỆU KHÁM PHÁ</span><strong>URL, request và địa chỉ gốc ZAP đã ghi nhận</strong></summary>
+      <div class="scan-detail-content">
+      <p>Danh sách này được tạo trong pha khám phá, trước Active Scan.</p>
       {% set seed = run.dast_discovery.get('seed_guidance', {}) %}
       {% if seed %}
       <details class="scan-disclosure">
@@ -292,7 +330,14 @@
       </details>
       {% if run.dast_discovery.get('requests') %}
         {% set observed = run.dast_discovery.requests %}
-        <details class="scan-disclosure" data-scan-table><summary>Request đã quan sát trước Active · {{ observed.total }} method + đường dẫn{% if observed.truncated %} · danh sách có giới hạn{% endif %}</summary>
+        {% set observation = observed.get('observation', {}) %}
+        <details class="scan-disclosure" data-scan-table><summary>Request từ bước khám phá · {{ observed.total }} method + đường dẫn{% if observed.truncated %} · danh sách có giới hạn{% endif %}</summary>
+          <p class="scan-footnote">{{ observed.total }} là số cặp method + đường dẫn khác nhau trong HAR do ZAP xuất ngay trước Active Scan. Khác với {{ run.dast_discovery.total }} URL phía trên: danh sách URL lấy từ site tree, còn HAR chỉ ghi request ZAP thực sự đã gửi/nhận ở pha khám phá.</p>
+          {% if observation.get('steps') %}
+            <p class="scan-footnote">Bước tạo dữ liệu của lượt này: {% for step in observation.get('steps', []) %}{% if step == 'requestor' %}Requestor (mở target hoặc URL GET dẫn đường){% elif step == 'spider' %}Traditional Spider{% elif step == 'spiderClient' %}Client Spider{% elif step == 'spiderAjax' %}AJAX Spider{% elif step == 'openapi' %}nhập OpenAPI{% else %}{{ step }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}. Passive Scan chỉ phân tích request đã có; Active Scan nằm sau thời điểm xuất HAR nên không làm tăng số này.</p>
+          {% else %}
+            <p class="scan-footnote">Lượt cũ chưa lưu chi tiết bước tạo HAR. Số này vẫn là request ZAP xuất trước Active Scan; lượt chạy mới sẽ ghi rõ các bước dẫn đến dữ liệu này.</p>
+          {% endif %}
           <p class="scan-footnote">Không chứng minh request đã được Active kiểm thử hoặc xác thực. Query, body và header không được lưu; một số giá trị đường dẫn được ẩn.</p>
           <div class="scan-toolbar" data-table-controls hidden><label>Tìm request <input type="search" data-table-search placeholder="Nhập method hoặc đường dẫn"></label></div>
           <div class="scan-table-wrap"><table class="scan-table"><thead><tr><th>Method</th><th>Đường dẫn</th></tr></thead><tbody>
@@ -301,44 +346,14 @@
           <div class="scan-empty" data-table-empty hidden>Không có request khớp tìm kiếm.</div>
           <div class="scan-pagination" data-table-controls hidden><span data-table-count aria-live="polite"></span><div><button type="button" data-table-prev>Trước</button><button type="button" data-table-next>Tiếp</button></div></div>
         </details>
-        {% if run.dast_coverage_comparison %}{% set comparison = run.dast_coverage_comparison %}
-        <details class="scan-disclosure"><summary>So request với lượt #{{ run.display_number_for(comparison.previous_run_id) }} · +{{ comparison.added_total }} / -{{ comparison.missing_total }}</summary>
-          <p class="scan-footnote">Khác biệt không chứng minh có lỗi mới hay đã sửa. Chỉ hiển thị tối đa 50 mục mỗi nhóm.</p>
-          {% for method, url in comparison.added %}<div class="scan-path">+ {{ method }} {{ url }}</div>{% endfor %}
-          {% for method, url in comparison.missing %}<div class="scan-path">− {{ method }} {{ url }}</div>{% endfor %}
-        </details>{% endif %}
       {% endif %}
-    </section>
+      </div>
+    </details>
   {% endif %}
 
-  <section class="panel scan-section">
-    <div class="scan-section-head"><div><span class="scan-kicker">KIỂM TRA VÀ CẤU HÌNH</span><h3>Thông tin kỹ thuật</h3><p>Chi tiết kết nối, đăng nhập và các bước ZAP đã cấu hình.</p></div></div>
-    {% if run.dast_preflight %}
-      <details class="scan-disclosure"><summary>Kiểm tra trước khi quét</summary>
-        {% for key, label in [('target', 'Mục tiêu'), ('extra_origin', 'Origin bổ sung'), ('openapi', 'Tài liệu OpenAPI'), ('login', 'URL đăng nhập'), ('auth_check', 'URL kiểm tra khi chưa đăng nhập')] %}
-          {% set check = run.dast_preflight.checks.get(key) %}
-          {% if check %}<p>{{ label }}: {% if check.reachable %}kết nối được (HTTP {{ check.http_status }}){% else %}không kết nối được{% endif %}{% if check.redirect %} · có chuyển hướng, chưa kiểm tra đích{% endif %}</p>{% endif %}
-        {% endfor %}
-        {% if run.dast_preflight.checks.get('target', {}).get('javascript_hint') %}<p>Trang có script; đây là gợi ý thử crawler trình duyệt, không phải kết luận website là SPA.</p>{% endif %}
-        {% if run.dast_preflight.checks.get('openapi', {}).get('openapi_json_detected') == false %}<p>JSON chưa có trường openapi/swagger; cần kiểm tra URL tài liệu.</p>{% endif %}
-        <p>Đăng nhập: {% if run.dast_preflight.auth_status == 'not_configured' %}không dùng tài khoản{% elif run.dast_preflight.auth_status == 'preflight_verified' %}đã xác minh trước khi quét; chưa xác minh phiên được duy trì suốt lần quét{% else %}chưa xác minh được; không thể kết luận đã quét trang cần đăng nhập{% endif %}.</p>
-        {% set diagnostic = run.dast_preflight.get('auth_diagnostic', {}) %}
-        {% if diagnostic and diagnostic.get('reason') != 'verified' %}
-          <p class="scan-notice">Chẩn đoán: {% if diagnostic.reason == 'authenticated_http_status' %}Yêu cầu kiểm tra sau bước đăng nhập của ZAP nhận HTTP {{ diagnostic.http_status }} thay vì 200. Chưa thể xác định là đăng nhập thất bại hay phiên không được gửi đúng.
-          {% elif diagnostic.reason == 'verify_request_failed' %}ZAP không gửi được yêu cầu kiểm tra đăng nhập; kiểm tra kết nối đến URL kiểm tra.
-          {% elif diagnostic.reason == 'zap_timeout' %}ZAP hết thời gian chờ khi thử đăng nhập; chưa xác định được đăng nhập có thành công không.
-          {% elif diagnostic.reason in ['docker_start_failed', 'docker_runner_failed'] %}Không chạy được container ZAP cho bước kiểm tra; xem trạng thái Docker.
-          {% elif diagnostic.reason == 'zap_plan_failed' %}Kế hoạch kiểm tra của ZAP thất bại hoặc có cảnh báo (mã thoát {{ diagnostic.exit_code }}); chưa đủ thông tin kết luận.
-          {% elif diagnostic.reason == 'verification_setup_failed' %}Không chuẩn bị được cấu hình kiểm tra đăng nhập.
-          {% elif diagnostic.reason == 'verify_result_unavailable' %}ZAP không báo kết quả bước kiểm tra theo định dạng nhận diện được.
-          {% elif diagnostic.reason == 'anonymous_check_not_protected' %}URL kiểm tra vẫn trả thành công khi chưa đăng nhập; hãy chọn URL GET yêu cầu đăng nhập.
-          {% elif diagnostic.reason == 'anonymous_check_unreachable' %}Không kết nối được URL kiểm tra khi chưa đăng nhập.
-          {% elif diagnostic.reason == 'anonymous_check_unexpected' %}URL kiểm tra khi chưa đăng nhập không trả 401/403 hoặc chuyển về trang đăng nhập.
-          {% elif diagnostic.reason == 'target_or_login_unreachable' %}Không kết nối được mục tiêu hoặc URL đăng nhập.
-          {% else %}Chưa có đủ thông tin để phân biệt lỗi đăng nhập và lỗi phiên.{% endif %}</p>
-        {% endif %}
-      </details>
-    {% else %}<p>Chưa có dữ liệu kiểm tra trước quét.</p>{% endif %}
+  <details class="panel scan-section scan-detail-block">
+    <summary><span class="scan-kicker">CHI TIẾT KỸ THUẬT</span><strong>Cấu hình ZAP và thời lượng quét</strong></summary>
+    <div class="scan-detail-content">
     {% if run.dast_discovery and run.dast_discovery.scan_metadata is defined %}
       {% set metadata = run.dast_discovery.scan_metadata %}
       <details class="scan-disclosure"><summary>Thông tin đối chiếu cấu hình ZAP</summary>
@@ -366,5 +381,6 @@
       </details>
     {% endif %}
     {% if run.tool_runs %}<div class="scan-tool-row">{% for tool_run in run.tool_runs %}<span class="tool-tag"{% if tool_run.status == 'not_applicable' and tool_run.error_message %} title="{{ tool_run.error_message }}"{% endif %}>{{ tool_run.tool }} · {{ tool_run.finding_count }} alert · {{ 'không áp dụng' if tool_run.status == 'not_applicable' else tool_run.status }}</span>{% endfor %}</div>{% endif %}
-  </section>
+    </div>
+  </details>
 {% endif %}

@@ -41,12 +41,13 @@ def register_team_routes(app, session_factory, write_audit_log):
         if team_role(db_session, team_id) != "owner":
             abort(403)
         email = request.form.get("email", "").strip().lower()
-        role = request.form.get("role", "viewer")
+        # New collaborators need to receive work and discuss it by default.
+        role = "member"
         user = db_session.query(User).filter_by(email=email).first()
-        if role not in {"member", "viewer"}:
-            abort(400)
         if not user:
             flash("Người này chưa có tài khoản. Hãy yêu cầu họ đăng ký và xác nhận OTP trước.", "error")
+        elif not user.is_email_verified:
+            flash("Người này chưa xác nhận email. Hãy yêu cầu họ xác nhận OTP trước khi vào team.", "error")
         elif db_session.query(TeamMember).filter_by(team_id=team_id, user_id=user.id).first():
             flash("Người dùng đã là thành viên của team.", "error")
         else:

@@ -5,7 +5,7 @@
 <div class="page-heading">
   <div>
     <div class="eyebrow">DAST · ENDPOINT INVENTORY</div>
-    <h2>Độ phủ endpoint DAST</h2>
+    <h2>Endpoint DAST đã ghi nhận</h2>
     <p>Danh sách endpoint dẫn đường của repository hiện tại.</p>
   </div>
   <a class="filter-chip" href="{{ url_for('overview', project_id=project.id) }}">← Về tổng quan</a>
@@ -21,13 +21,13 @@
 </section>
 
 <details class="inventory-note">
-  <summary><b>Cách đọc độ phủ endpoint</b></summary>
+  <summary><b>Cách đọc trạng thái endpoint</b></summary>
   <div>“Đã ZAP quan sát” là request/site tree; không đồng nghĩa đã Active Scan mọi tham số. “Chưa quan sát” là route GET dùng làm dẫn đường. “Cần dữ liệu/thao tác” không tự gửi. Inventory chỉ lưu <span class="mono">method + path</span>, nguồn và lượt thấy gần nhất.</div>
 </details>
 
 <section class="panel inventory-panel">
   <div class="panel-head">
-    <div><h2>Bảng độ phủ endpoint</h2><div class="sub"><span id="inventory-visible-count">{{ endpoint_rows|length }}</span> / {{ endpoint_rows|length }} endpoint đang hiển thị</div></div>
+    <div><h2>Bảng trạng thái endpoint</h2><div class="sub"><span id="inventory-visible-count">{{ endpoint_rows|length }}</span> / {{ endpoint_rows|length }} endpoint đang hiển thị</div></div>
     <div class="inventory-filters">
       <input id="inventory-search" type="search" placeholder="Tìm method, path hoặc nguồn…" aria-label="Tìm endpoint">
       <select id="inventory-source" aria-label="Lọc theo nguồn">
@@ -43,8 +43,8 @@
         <option value="manual">Route động</option>
         <option value="neutral">Chỉ theo dõi</option>
       </select>
-      <select id="inventory-coverage" aria-label="Lọc theo độ phủ">
-        <option value="">Tất cả độ phủ</option>
+      <select id="inventory-coverage" aria-label="Lọc theo trạng thái ZAP">
+        <option value="">Tất cả trạng thái ZAP</option>
         <option value="observed">Đã ZAP quan sát</option>
         <option value="not_observed">Chưa ZAP quan sát</option>
         <option value="needs_manual_input">Cần dữ liệu/thao tác</option>
@@ -53,7 +53,7 @@
   </div>
   <div class="inventory-table-wrap">
     <table class="inventory-table">
-      <thead><tr><th>METHOD</th><th>ĐƯỜNG DẪN</th><th>ĐỘ PHỦ</th><th>NGUỒN</th><th>PHẠM VI</th><th>DÙNG Ở LƯỢT NHANH</th><th>THẤY GẦN NHẤT</th></tr></thead>
+      <thead><tr><th>METHOD</th><th>ĐƯỜNG DẪN</th><th>TRẠNG THÁI ZAP</th><th>NGUỒN</th><th>PHẠM VI</th><th>DÙNG Ở LƯỢT NHANH</th><th>THẤY GẦN NHẤT</th></tr></thead>
       <tbody id="inventory-body">
       {% for item in endpoint_rows %}
         <tr data-search="{{ (item.record.method ~ ' ' ~ item.record.path ~ ' ' ~ item.source_text ~ ' ' ~ item.scope_label ~ ' ' ~ item.coverage_text)|lower }}" data-source="{{ item.source_text }}" data-seed="{{ item.seed_class }}" data-coverage="{{ item.coverage.key }}">

@@ -19,10 +19,26 @@
     <p><b>Mức lưu trong SentriAI:</b> {{ 'Chưa xác định' if finding.severity == 'unknown' else finding.severity|capitalize }} · <b>Mức gốc:</b> {{ grade.original }}{% if grade.confidence %} · <b>Confidence:</b> {{ grade.confidence }}{% endif %}</p>
     {% if grade.cwe %}<p><b>CWE do công cụ cung cấp:</b> {{ grade.cwe }}</p>{% endif %}
     {% if grade.vectors %}<p><b>Vector trong dữ liệu nguồn:</b> {{ grade.vectors|join('; ') }}. Đây là thông tin tham khảo; chưa xác định vector nào tạo ra điểm tối đa.</p>{% endif %}
-    <p>{{ grade.reason }}</p>
-    <p class="sub">{{ grade.verification }} Không tự nâng Critical chỉ theo CWE.</p>
-    {% if not integrity.severity_consistent %}<p class="scan-note"><b>Bản ghi lịch sử chưa được đối chiếu:</b> finding này bị loại khỏi dashboard, báo cáo và ngữ cảnh AI vì thiếu raw output scanner hoặc mức lưu không khớp dữ liệu gốc. Hãy chạy lại công cụ để có evidence mới.</p>{% else %}<p class="sub">Đã đối chiếu: mức hiển thị tái tính khớp raw output scanner được lưu cùng finding.</p>{% endif %}
+    <table style="margin:14px 0 0"><tr><th>Cách xác định</th><th>Dữ liệu của finding này</th></tr>
+      <tr><td>Giá trị scanner</td><td>{{ grade.calculation.source }}</td></tr>
+      <tr><td>Quy tắc quy đổi</td><td>{{ grade.calculation.rule }}</td></tr>
+      <tr><td>Kết quả</td><td><b>{{ grade.calculation.result }}</b></td></tr>
+    </table>
+    {% if not integrity.severity_consistent %}<p class="scan-note"><b>Bản ghi lịch sử chưa được đối chiếu:</b> finding này bị loại khỏi dashboard, báo cáo và ngữ cảnh AI vì thiếu raw output scanner hoặc mức lưu không khớp dữ liệu gốc. Hãy chạy lại công cụ để có evidence mới.</p>{% endif %}
     {% if grade.reference %}<a href="{{ grade.reference }}" target="_blank" rel="noopener">Tài liệu công cụ ↗</a>{% endif %}
+  </div>
+</section>
+
+<section class="panel" style="margin-top:18px">
+  <div class="panel-head"><h2>Điều kiện ghi nhận</h2>{% if admission.accepted %}<span class="status-pill completed">Đạt tiêu chí</span>{% else %}<span class="status-pill pending_verification">Cần xem phạm vi</span>{% endif %}</div>
+  <div style="padding:14px 16px">
+    <table style="margin:0"><tr><th>Điều kiện</th><th>Dữ liệu đối chiếu của finding này</th></tr>
+      <tr><td>Raw output</td><td>{{ admission.raw.storage }}<br>{% for field_name, field_value in admission.raw.source_fields %}<span class="mono">{{ field_name }}</span> = <span class="mono">{{ field_value }}</span>{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>
+      <tr><td>Định danh</td><td>{{ admission.identity.text }}</td></tr>
+      <tr><td>Phạm vi</td><td>{{ admission.scope.text }}</td></tr>
+      <tr><td>Mức độ</td><td>{{ admission.severity.text }}</td></tr>
+    </table>
+    <a class="sub" style="display:inline-block;margin-top:10px" href="{{ url_for('finding_evidence_receipt', project_id=project.id, finding_id=finding.id) }}" target="_blank" rel="noopener">Mở biên nhận evidence JSON của finding →</a>
   </div>
 </section>
 
@@ -44,14 +60,13 @@
         <div><p class="sub">Hạn giao việc</p><b class="mono">{{ finding.assignment_due_at|vn_time if finding.assignment_due_at else 'Chưa đặt' }}</b></div>
         <div><p class="sub">Hạn SLA</p><b class="mono">{{ finding.due_at|vn_time if finding.due_at else 'Không áp dụng' }}</b></div>
       </div>
-      <p class="sub" style="margin-top:13px">Hạn giao việc do Owner đặt cho người xử lý; SLA là mục tiêu theo mức độ và không tự thay đổi khi giao lại.</p>
 
       {% if current_role == 'owner' %}
       <details style="margin-top:13px" {% if finding.status in ['new', 'reassignment_requested'] %}open{% endif %}>
         <summary><b>{{ 'Giao lại finding' if finding.assignee else 'Giao finding' }}</b></summary>
         <form method="POST" action="{{ url_for('assign_finding', project_id=project.id, finding_id=finding.id) }}" style="display:grid;gap:8px;margin-top:10px">
           <select name="assignee_user_id" required><option value="">Chọn người xử lý</option>{% for member in assignable_members %}<option value="{{ member.user_id }}" {% if finding.assignee_user_id == member.user_id %}selected{% endif %}>{{ member.user.name }} · {{ member.role }}</option>{% endfor %}</select>
-          <label class="sub">Hạn giao việc <input type="datetime-local" name="assignment_due_at" required></label>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) 132px;gap:8px"><label class="sub">Hạn giao việc <input type="date" name="assignment_due_at" required></label><label class="sub">Giờ (tuỳ chọn) <input type="time" name="assignment_due_time" value="23:59"><small>Để trống: 23:59</small></label></div>
           <textarea name="assignment_note" maxlength="1000" rows="2" style="width:100%;resize:vertical" placeholder="Ghi chú/lý do giao lại (bắt buộc khi đổi người xử lý)"></textarea>
           <button class="mini-btn" style="justify-self:start">{{ 'Giao lại và chờ nhận' if finding.assignee else 'Giao và chờ nhận' }}</button>
         </form>
@@ -126,7 +141,6 @@
       <p><b>Hướng khắc phục:</b> {{ scanner_guidance.remediation }}</p>
       <p><b>Test lại:</b> {{ scanner_guidance.retest }}</p>
       {% if scanner_guidance.reference %}<p><a class="filter-chip" target="_blank" rel="noopener" href="{{ scanner_guidance.reference }}">Tài liệu tham chiếu ↗</a></p>{% endif %}
-      <p class="sub">Đây là hướng dẫn cố định theo tool/rule/CVE; không phải nội dung Gemini tạo ra.</p>
     </div>
   </section>
 
@@ -135,7 +149,7 @@
     <div style="padding:16px">
       {% set quick = ai_remediations.quick %}{% set detail = ai_remediations.detail %}
       <div style="padding:10px 11px;border:1px solid rgba(55,124,255,.2);border-radius:8px;background:rgba(55,124,255,.045);font-size:12px;line-height:1.55">
-        <b>AI chỉ đề xuất, không tự sửa source.</b> Developer cần review thay đổi, chạy test và quét lại đúng tool để xác nhận finding không còn. Diff chỉ được đề xuất khi code snippet scanner lưu có đủ context.
+        <b>AI chỉ đề xuất, không tự sửa source.</b>
       </div>
 
       <section style="margin-top:12px;padding:11px 12px;border:1px solid rgba(46,193,132,.27);border-radius:9px;background:rgba(46,193,132,.035)">

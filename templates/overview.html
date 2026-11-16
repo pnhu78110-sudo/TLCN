@@ -66,7 +66,7 @@
 {% endfor %}
 
 <div class="panel" style="padding:15px 17px;display:grid;grid-template-columns:repeat(4,1fr);gap:12px">
-  <div><div class="eyebrow">RỦI RO MỚI · ALL SCANS</div><strong style="font-size:22px">{{ code_new_count }} <span style="color:var(--text-dim)">/</span> {{ dast_new_count }}</strong><div class="sub" title="Code Scan: Full Scan tương thích. DAST: fingerprint lần đầu quan sát trên target hiện tại.">SAST/SCA / DAST</div><a class="sub" style="display:inline-block;margin-top:4px;color:var(--blue)" href="{{ url_for('findings_list', project_id=project.id, scope='all', change='discovered') }}">Xem chi tiết</a></div>
+  <div><div class="eyebrow">PHÁT HIỆN THÊM · LƯỢT MỚI NHẤT</div><strong style="font-size:22px">{{ code_new_count if code_comparison_ready else '—' }} <span style="color:var(--text-dim)">/</span> {{ dast_new_count if dast_comparison_ready else '—' }}</strong><div class="sub" title="Chỉ tính finding có ở lượt hoàn tất mới nhất nhưng không có ở lượt tương thích ngay trước đó. DAST chỉ so sánh cùng target, profile, preset, kiểu khám phá và cấu hình đăng nhập.">SAST/SCA / DAST · cùng cấu hình</div><a class="sub" style="display:inline-block;margin-top:4px;color:var(--blue)" href="{{ url_for('findings_list', project_id=project.id, scope='all', change='new') }}">Xem finding phát hiện thêm</a></div>
   <div><div class="eyebrow">CẦN XỬ LÝ · ALL SCANS</div><strong style="font-size:22px">{{ open_finding_count }}</strong><div class="sub">SAST/SCA + DAST · không đếm trùng</div></div>
   <div><div class="eyebrow">ĐÃ XÁC MINH SỬA · ALL SCANS</div><strong style="font-size:22px;color:var(--fixed)">{{ confirmed_fixed_count }}</strong><div class="sub">Có quét lại tương thích</div></div>
   <div><div class="eyebrow">SLA / RELEASE · ALL SCANS</div><strong style="font-size:16px;color:{% if overdue_count or release_blocked %}var(--crit){% else %}var(--fixed){% endif %}">{% if release_blocked %}Cần review{% else %}An toàn{% endif %}</strong><div class="sub">{{ overdue_count }} finding quá hạn SLA</div></div>
@@ -116,12 +116,6 @@
     <div style="grid-column:1/-1;display:flex;align-items:flex-start;gap:9px;padding:9px 11px;border:1px solid {% if dast_runtime.state == 'ready' %}rgba(46,193,132,.3){% else %}rgba(255,142,92,.35){% endif %};border-radius:9px;background:{% if dast_runtime.state == 'ready' %}rgba(46,193,132,.05){% else %}rgba(255,142,92,.06){% endif %}">
       <span aria-hidden="true" style="margin-top:1px;color:{% if dast_runtime.state == 'ready' %}var(--fixed){% else %}var(--crit){% endif %}">●</span>
       <div class="sub"><b style="color:var(--text)">{{ dast_runtime.label }}</b> · {{ dast_runtime.message }}{% if dast_runtime.state != 'ready' %} Bạn vẫn có thể lưu cấu hình; hệ thống sẽ không tạo lượt quét lỗi khi Docker chưa sẵn sàng.{% endif %}</div>
-    </div>
-    <div style="grid-column:1/-1;padding:10px 11px;border:1px solid rgba(112,89,255,.24);border-radius:9px;background:rgba(112,89,255,.045)">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px"><div style="font-size:12px;font-weight:700;color:var(--text)">Endpoint inventory DAST</div><a class="filter-chip" style="padding:5px 8px" href="{{ url_for('dast_inventory', project_id=project.id) }}">Xem danh sách</a></div>
-      <div class="sub" style="margin-top:4px">
-        {{ dast_inventory.total }} endpoint đã lưu an toàn · {{ dast_inventory.observed_by_zap }} đã được ZAP quan sát · {{ dast_inventory.from_code }} từ Code Scan · {{ dast_inventory.seed_eligible }} GET có thể làm điểm bắt đầu.
-      </div>
     </div>
     {% if runtime_readiness %}
     <details style="grid-column:1/-1;padding:10px 11px;border:1px solid rgba(55,124,255,.24);border-radius:9px;background:rgba(55,124,255,.045)">
@@ -183,35 +177,26 @@
     <p style="grid-column:1/-1;margin:0;padding:9px 11px;border:1px solid rgba(55,124,255,.18);border-radius:8px;background:rgba(55,124,255,.045);font-size:12px;color:var(--text-dim)"><b style="color:var(--text)">Phạm vi:</b> chỉ quét hệ thống bạn sở hữu hoặc được ủy quyền.</p>
     <label id="active-consent" style="display:none;grid-column:1/-1;font-size:12px;color:#ffbf73;padding:10px 12px;border:1px solid rgba(255,191,115,.3);background:rgba(255,191,115,.07);border-radius:8px"><input type="checkbox" name="active_scan_consent" value="1"> Tôi hiểu Active Scan sẽ gửi payload kiểm thử; chỉ chạy trên hệ thống tôi sở hữu hoặc được ủy quyền.</label>
     <details style="grid-column:1/-1;font-size:12px;color:var(--text-dim)">
-      <summary style="cursor:pointer;font-weight:700">DAST có đăng nhập · Tự nhận diện</summary>
+      <summary style="cursor:pointer;font-weight:700">DAST có đăng nhập</summary>
       <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:9px">
         <label><input type="checkbox" name="dast_auth_enabled" value="1" {% if project.dast_auth_enabled %}checked{% endif %}> Dùng test account</label>
         <input name="dast_auth_username" autocomplete="username" placeholder="Email/username test account" value="{{ dast_auth_username_hint }}">
         <input name="dast_auth_password" type="password" autocomplete="new-password" placeholder="{% if project.dast_auth_password_enc %}Mật khẩu đã lưu · để trống để dùng lại{% else %}Mật khẩu test account{% endif %}">
         <input id="dast-auth-url-mode" name="dast_auth_url_mode" type="hidden" value="auto">
-        <p class="sub" style="grid-column:1/-1;margin:0">Chỉ cần test account; URL đăng nhập, URL kiểm tra phiên và field kỹ thuật được tự nhận diện.</p>
       </div>
       {% if dast_auth_suggestions.default_login_url and dast_auth_suggestions.default_verify_url %}
       <div style="margin-top:9px;padding:9px 11px;border:1px solid rgba(55,124,255,.18);border-radius:8px;background:rgba(55,124,255,.045)">
         <b style="color:var(--text)">Tự nhận từ Code Scan</b>
-        <div class="sub" style="margin-top:4px">Đăng nhập: <span class="mono">{{ dast_auth_suggestions.login[0].path }}</span> · Kiểm tra phiên: <span class="mono">{{ dast_auth_suggestions.verify[0].path }}</span>. Hai URL sẽ tự ghép theo Target hiện tại khi lưu.</div>
-      </div>
-      {% else %}
-      <p class="sub" style="margin:9px 0 0">Chưa đủ route tĩnh để tự chọn cả hai URL. Hãy chạy Code Scan trước; chỉ dùng cấu hình nâng cao bên dưới khi source không thể hiện rõ luồng đăng nhập.</p>
-      {% endif %}
-      {% if dast_architecture and dast_architecture.auth_mode_hint %}
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:9px">
-        <span class="sub" title="{{ dast_architecture.auth_mode_hint.reason }}">Luồng đăng nhập nhận diện: <b>{{ dast_architecture.auth_mode_hint.label }}</b></span>
+        <div class="sub" style="margin-top:4px">Đăng nhập: <span class="mono">{{ dast_auth_suggestions.login[0].path }}</span> <span class="mono">({{ dast_auth_suggestions.login[0].file or 'source' }})</span> · Kiểm tra phiên: <span class="mono">{{ dast_auth_suggestions.verify[0].path }}</span> <span class="mono">({{ dast_auth_suggestions.verify[0].file or 'source' }})</span></div>
       </div>
       {% endif %}
       <details style="margin-top:9px">
-        <summary class="sub" style="cursor:pointer">Cấu hình nâng cao: tự nhập hai URL khi tự nhận sai</summary>
+        <summary class="sub" style="cursor:pointer">Tự nhập URL khi hệ thống nhận diện chưa đúng</summary>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px">
-          <input id="dast-auth-login-url" name="dast_auth_login_url" type="url" placeholder="Login URL/API" value="{{ project.dast_auth_login_url or '' }}">
-          <input id="dast-auth-verify-url" name="dast_auth_verify_url" type="url" placeholder="URL GET kiểm tra đăng nhập" value="{{ project.dast_auth_verify_url or '' }}" title="GET an toàn: chưa đăng nhập trả 401/403 hoặc chuyển login; sau đăng nhập trả 200.">
+          <input id="dast-auth-login-url" name="dast_auth_login_url" type="url" placeholder="URL đăng nhập" value="{{ project.dast_auth_login_url or '' }}">
+          <input id="dast-auth-verify-url" name="dast_auth_verify_url" type="url" placeholder="URL GET kiểm tra phiên" value="{{ project.dast_auth_verify_url or '' }}">
         </div>
       </details>
-      <p class="sub" id="dast-auth-help">Dùng test account; bước sẵn sàng sẽ xác minh đăng nhập trước khi quét.</p>
     </details>
     <button class="scan-btn" style="justify-self:end">Lưu DAST</button>
   </form>
@@ -251,9 +236,10 @@
     </div>
   </div>
   <table>
-    <tr><th>Luồng quét</th><th>Commit</th><th>Trigger</th><th>Trạng thái</th><th>Thời gian (VN)</th><th>Thời lượng</th><th>Số finding</th><th>Thông tin</th>{% if current_role in ['owner', 'member'] %}<th></th>{% endif %}</tr>
+    <tr><th>Lượt</th><th>Luồng quét</th><th>Commit</th><th>Trigger</th><th>Trạng thái</th><th>Thời gian (VN)</th><th>Thời lượng</th><th>Số finding</th><th>Thông tin</th>{% if current_role in ['owner', 'member'] %}<th></th>{% endif %}</tr>
     {% for run in runs %}
     <tr>
+      <td class="mono"><b>#{{ run.display_number }}</b></td>
       <td><span class="tool-tag">{% if run.scan_scope == 'dast' %}DAST · ZAP · {% if run.scan_profile == 'legacy' %}Lần cũ{% else %}{{ run.scan_profile|capitalize }}{% endif %}{% if run.dast_scan_preset %} · {{ run.dast_scan_preset|capitalize }}{% endif %}{% if run.dast_target_type == 'auto' %} · Tự động{% elif run.dast_web_discovery == 'client' %} · Client Spider{% elif run.dast_web_discovery == 'traditional' %} · Spider thường{% elif run.dast_target_type == 'openapi' %} · OpenAPI cũ{% else %} · Khám phá không rõ{% endif %}{% else %}Code · SAST/SCA{% if run.is_incremental %} · Phần thay đổi{% elif run.trigger == 'push_confirmed' %} · Commit đã xác nhận{% endif %}{% endif %}{% if not run.repository_current %} · Repo trước{% endif %}</span></td>
       <td class="mono filepath">{% if run.commit_hash %}<span title="Commit đầy đủ: {{ run.commit_hash }}" aria-label="Commit đầy đủ {{ run.commit_hash }}">{{ run.commit_hash[:10] }}</span>{% else %}-{% endif %}</td>
       <td>{{ run.trigger }}</td>
@@ -285,7 +271,7 @@
       {% endif %}
     </tr>
     {% else %}
-    <tr><td colspan="{% if current_role in ['owner', 'member'] %}9{% else %}8{% endif %}" style="color:var(--text-dim);">Chưa có lần quét nào.</td></tr>
+    <tr><td colspan="{% if current_role in ['owner', 'member'] %}10{% else %}9{% endif %}" style="color:var(--text-dim);">Chưa có lần quét nào.</td></tr>
     {% endfor %}
   </table>
 </div>
