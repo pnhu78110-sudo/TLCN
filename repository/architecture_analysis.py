@@ -34,9 +34,9 @@ _LABELS = {
 }
 
 
-def _read_text(path, max_bytes=512 * 1024):
+def _read_text(path, max_bytes=None):
     try:
-        if os.path.getsize(path) > max_bytes:
+        if max_bytes is not None and os.path.getsize(path) > max_bytes:
             return None
         with open(path, encoding="utf-8") as handle:
             return handle.read()
@@ -200,7 +200,7 @@ def _auth_mode_hint(classification):
     return None
 
 
-def analyze_web_architecture(root, routes=None, max_files=5000):
+def analyze_web_architecture(root, routes=None, max_files=None):
     """Classify a repository from evidence that is stable across deployments.
 
     ``routes`` is optional metadata produced by ``collect_route_candidates``.
@@ -210,6 +210,10 @@ def analyze_web_architecture(root, routes=None, max_files=5000):
     files_seen, truncated = 0, False
     node_dependencies, python_dependencies = set(), set()
     file_paths, evidence = set(), []
+    # Keep only relative filenames as static OpenAPI/Swagger evidence.  This
+    # is a hint for a bounded runtime probe, never a claim that the document
+    # is enabled in the deployed application.
+    openapi_spec_files = []
     runtime_hints, runtime_candidates, compose_port_hints = [], [], []
     candidate_keys = set()
 
@@ -237,11 +241,14 @@ def analyze_web_architecture(root, routes=None, max_files=5000):
             if os.path.islink(path):
                 continue
             files_seen += 1
-            if files_seen > max_files:
+            if max_files is not None and files_seen > max_files:
                 truncated = True
                 break
             relative = (name if relative_dir == "." else relative_dir + "/" + name)
             lower = relative.lower()
+            if re.search(r"(?:^|/)(?:openapi|swagger)(?:[-_.][a-z0-9_.-]+)?\.(?:json|ya?ml)$", lower):
+                if len(openapi_spec_files) < 4:
+                    openapi_spec_files.append(relative)
             if name.lower() in _MANIFEST_NAMES:
                 raw = _read_text(path)
                 if raw is not None:
@@ -314,6 +321,11 @@ def analyze_web_architecture(root, routes=None, max_files=5000):
     node_backend_present = bool(node_dependencies & {"@nestjs/core", "express", "koa", "fastify"}) or any(
         item in route_frameworks for item in {"NestJS", "Express"})
     server_template_present = "templates" in file_paths
+    openapi_dependencies = {
+        "@nestjs/swagger", "swagger-ui-express", "swagger-jsdoc", "express-openapi",
+        "tsoa", "drf-spectacular", "drf-yasg", "flask-openapi3", "flask-smorest",
+    }
+    openapi_dependency_present = bool((node_dependencies | python_dependencies) & openapi_dependencies)
 
     if next_present or nuxt_present or sveltekit_present:
         classification, confidence = "full_stack_hybrid", "high"
@@ -348,12 +360,25 @@ def analyze_web_architecture(root, routes=None, max_files=5000):
         add_evidence("Không tìm thấy manifest/cấu trúc đủ mạnh để phân loại")
 
     client_spider_hint = classification in {"spa", "full_stack_hybrid", "spa_separate_backend"}
+    openapi_probe_reasons = []
+    if openapi_spec_files:
+        openapi_probe_reasons.append("Có tệp đặc tả OpenAPI/Swagger trong repository")
+    if fastapi_present:
+        # FastAPI publishes /openapi.json by default unless the application
+        # explicitly disables it, therefore a bounded probe is worthwhile.
+        openapi_probe_reasons.append("Phát hiện FastAPI có đặc tả OpenAPI mặc định")
+    if openapi_dependency_present:
+        openapi_probe_reasons.append("Phát hiện thư viện tạo tài liệu OpenAPI/Swagger")
+    for reason in openapi_probe_reasons:
+        add_evidence(reason)
     return {
         "version": 1,
         "classification": classification,
         "label": _LABELS[classification],
         "confidence": confidence,
         "client_spider_hint": client_spider_hint,
+        "openapi_probe_hint": bool(openapi_probe_reasons),
+        "openapi_probe_reasons": openapi_probe_reasons,
         "possible_separate_backend": classification == "spa_separate_backend",
         "runtime_candidates": runtime_candidates,
         "auth_mode_hint": _auth_mode_hint(classification),

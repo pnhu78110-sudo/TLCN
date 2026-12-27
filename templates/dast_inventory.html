@@ -5,65 +5,73 @@
 <div class="page-heading">
   <div>
     <div class="eyebrow">DAST · ENDPOINT INVENTORY</div>
-    <h2>Endpoint DAST đã ghi nhận</h2>
-    <p>Danh sách endpoint dẫn đường của repository hiện tại.</p>
+    <h2>Danh sách endpoint và URL của dự án</h2>
+    <p>Dữ liệu từ mã nguồn và các lượt DAST tương thích.</p>
   </div>
   <a class="filter-chip" href="{{ url_for('overview', project_id=project.id) }}">← Về tổng quan</a>
 </div>
 
 <section class="inventory-stats" aria-label="Tóm tắt endpoint inventory">
-  <div class="inventory-stat"><span>TỔNG ENDPOINT</span><strong>{{ inventory.total }}</strong><small>repository generation {{ generation }}</small></div>
-  <div class="inventory-stat"><span>ĐÃ ZAP QUAN SÁT</span><strong>{{ inventory.observed_by_zap }}</strong><small>từ request hoặc site tree</small></div>
-  <div class="inventory-stat"><span>CHƯA ZAP QUAN SÁT</span><strong>{{ inventory.not_observed }}</strong><small>GET tĩnh từ Code Scan/OpenAPI</small></div>
-  <div class="inventory-stat"><span>CẦN DỮ LIỆU/THAO TÁC</span><strong>{{ inventory.needs_manual_input }}</strong><small>body, giá trị mẫu hoặc luồng nghiệp vụ</small></div>
-  <div class="inventory-stat"><span>TỪ CODE SCAN</span><strong>{{ inventory.from_code }}</strong><small>route trích được từ source</small></div>
-  <div class="inventory-stat"><span>GET DẪN ĐƯỜNG</span><strong>{{ inventory.seed_eligible }}</strong><small>có thể dùng làm seed an toàn</small></div>
+  <div class="inventory-stat"><span>TỔNG BẢN GHI</span><strong>{{ inventory.total }}</strong><small>Kho mã nguồn hiện tại</small></div>
+  <div class="inventory-stat"><span>ZAP ĐÃ GHI NHẬN</span><strong>{{ inventory.observed_by_zap }}</strong><small>từ yêu cầu HTTP hoặc cây URL</small></div>
+  <div class="inventory-stat"><span>ĐÃ GỬI YÊU CẦU ACTIVE</span><strong>{{ inventory.active_attempted }}</strong><small>có bằng chứng gửi Active</small></div>
 </section>
 
-<details class="inventory-note">
-  <summary><b>Cách đọc trạng thái endpoint</b></summary>
-  <div>“Đã ZAP quan sát” là request/site tree; không đồng nghĩa đã Active Scan mọi tham số. “Chưa quan sát” là route GET dùng làm dẫn đường. “Cần dữ liệu/thao tác” không tự gửi. Inventory chỉ lưu <span class="mono">method + path</span>, nguồn và lượt thấy gần nhất.</div>
-</details>
+{% if active_evidence and (active_evidence.groups or active_evidence.separate or active_evidence.legacy_full) %}{% include "_dast_evidence_history.html" %}{% elif has_dast_history and inventory_panel != "history" %}<p><a class="filter-chip" href="{{ inventory_url('dast-evidence-reference', inventory_panel='history') }}">Xem tổng hợp và đối chiếu bằng chứng Active</a></p>{% endif %}
 
-<section class="panel inventory-panel">
+<section class="panel inventory-panel" id="endpoint-list">
   <div class="panel-head">
-    <div><h2>Bảng trạng thái endpoint</h2><div class="sub"><span id="inventory-visible-count">{{ endpoint_rows|length }}</span> / {{ endpoint_rows|length }} endpoint đang hiển thị</div></div>
-    <div class="inventory-filters">
-      <input id="inventory-search" type="search" placeholder="Tìm method, path hoặc nguồn…" aria-label="Tìm endpoint">
-      <select id="inventory-source" aria-label="Lọc theo nguồn">
+    <div><h2>Chi tiết endpoint và URL</h2><div class="sub"><span id="inventory-visible-count">{{ endpoint_rows|length }}</span> / {{ matches }} bản ghi khớp</div></div>
+    <form class="inventory-filters" method="get" action="{{ url_for('dast_inventory', project_id=project.id, _anchor='endpoint-list') }}">
+      <input name="inventory_q" value="{{ filters.inventory_q }}" maxlength="160" id="inventory-search" type="search" placeholder="Tìm phương thức hoặc đường dẫn…" aria-label="Tìm endpoint">
+      <select name="inventory_source" id="inventory-source" aria-label="Lọc theo nguồn">
         <option value="">Tất cả nguồn</option>
-        <option value="code scan">Code Scan</option>
-        <option value="zap request">ZAP request</option>
-        <option value="zap site tree">ZAP site tree</option>
-        <option value="openapi">OpenAPI</option>
+        <option value="code scan"{% if filters.inventory_source == 'code scan' %} selected{% endif %}>Code Scan</option>
+        <option value="zap request"{% if filters.inventory_source == 'zap request' %} selected{% endif %}>ZAP request</option>
+        <option value="zap site tree"{% if filters.inventory_source == 'zap site tree' %} selected{% endif %}>ZAP site tree</option>
+        <option value="openapi"{% if filters.inventory_source == 'openapi' %} selected{% endif %}>OpenAPI</option>
       </select>
-      <select id="inventory-seed" aria-label="Lọc endpoint dẫn đường">
+      <select name="inventory_seed" id="inventory-seed" aria-label="Lọc endpoint dẫn đường">
         <option value="">Tất cả trạng thái</option>
-        <option value="ready">GET dẫn đường</option>
-        <option value="manual">Route động</option>
-        <option value="neutral">Chỉ theo dõi</option>
+        <option value="ready"{% if filters.inventory_seed == 'ready' %} selected{% endif %}>Có thể dùng GET làm điểm bắt đầu</option>
+        <option value="manual"{% if filters.inventory_seed == 'manual' %} selected{% endif %}>Đường dẫn có tham số động</option>
+        <option value="neutral"{% if filters.inventory_seed == 'neutral' %} selected{% endif %}>Chỉ theo dõi</option>
       </select>
-      <select id="inventory-coverage" aria-label="Lọc theo trạng thái ZAP">
+      <select name="inventory_coverage" id="inventory-coverage" aria-label="Lọc theo trạng thái ZAP">
         <option value="">Tất cả trạng thái ZAP</option>
-        <option value="observed">Đã ZAP quan sát</option>
-        <option value="not_observed">Chưa ZAP quan sát</option>
-        <option value="needs_manual_input">Cần dữ liệu/thao tác</option>
+        <option value="observed"{% if filters.inventory_coverage == 'observed' %} selected{% endif %}>ZAP đã ghi nhận</option>
+        <option value="not_observed"{% if filters.inventory_coverage == 'not_observed' %} selected{% endif %}>ZAP chưa ghi nhận</option>
+        <option value="needs_manual_input"{% if filters.inventory_coverage == 'needs_manual_input' %} selected{% endif %}>Cần dữ liệu/thao tác</option>
       </select>
-    </div>
+      <select name="inventory_active" id="inventory-active" aria-label="Lọc theo trạng thái gửi Active">
+        <option value="">Tất cả Active</option>
+        <option value="sent"{% if filters.inventory_active == 'sent' %} selected{% endif %}>Đã gửi yêu cầu Active</option>
+        <option value="unconfirmed"{% if filters.inventory_active == 'unconfirmed' %} selected{% endif %}>Chưa có bằng chứng gửi Active</option>
+      </select>
+      <button type="submit" class="mini-btn">Lọc</button>
+    </form>
   </div>
   <div class="inventory-table-wrap">
     <table class="inventory-table">
-      <thead><tr><th>METHOD</th><th>ĐƯỜNG DẪN</th><th>TRẠNG THÁI ZAP</th><th>NGUỒN</th><th>PHẠM VI</th><th>DÙNG Ở LƯỢT NHANH</th><th>THẤY GẦN NHẤT</th></tr></thead>
+      <thead><tr><th>Phương thức</th><th>ĐƯỜNG DẪN</th><th>TRẠNG THÁI KHÁM PHÁ</th><th>BẰNG CHỨNG KHÁM PHÁ</th><th>LẦN GỬI ACTIVE GẦN NHẤT</th><th>KẾT QUẢ VÀ BẰNG CHỨNG ACTIVE</th><th>LẦN GHI NHẬN GẦN NHẤT</th></tr></thead>
       <tbody id="inventory-body">
       {% for item in endpoint_rows %}
-        <tr data-search="{{ (item.record.method ~ ' ' ~ item.record.path ~ ' ' ~ item.source_text ~ ' ' ~ item.scope_label ~ ' ' ~ item.coverage_text)|lower }}" data-source="{{ item.source_text }}" data-seed="{{ item.seed_class }}" data-coverage="{{ item.coverage.key }}">
+        <tr data-search="{{ (item.record.method ~ ' ' ~ item.record.path ~ ' ' ~ item.source_text ~ ' ' ~ item.scope_label ~ ' ' ~ item.coverage_text)|lower }}" data-source="{{ item.source_text }}" id="endpoint-{{ item.record.id }}" data-seed="{{ item.seed_class }}" data-coverage="{{ item.coverage.key }}" data-active="{{ 'sent' if item.active_run_id else 'unconfirmed' }}">
           <td><span class="method-pill {{ item.record.method|lower }}">{{ item.record.method }}</span></td>
-          <td class="endpoint-path mono">{{ item.record.path }}</td>
-          <td><span class="coverage-tag {{ item.coverage.key }}">{{ item.coverage.label }}</span><div class="coverage-reason">{{ item.coverage.reason }}</div></td>
-          <td>{% for source in item.sources %}<span class="tool-tag" style="margin:2px 3px 2px 0">{{ source }}</span>{% endfor %}</td>
-          <td><span class="scope-tag {{ item.record.origin_scope }}">{{ item.scope_label }}</span></td>
-          <td><span class="seed-tag {{ item.seed_class }}">{{ item.seed_label }}</span></td>
-          <td>{% if item.last_seen_number %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=item.record.last_seen_run_id) }}">Lượt #{{ item.last_seen_number }}</a>{% else %}<span class="sub">Chưa có lượt ZAP</span>{% endif %}</td>
+          <td class="endpoint-path"><span class="mono">{{ item.record.path }}</span><div class="sub">{{ item.scope_label }}</div><div class="sub">{{ item.endpoint_label }}</div></td>
+          <td><span class="coverage-tag {{ item.coverage.key }}">{{ item.coverage.label }}</span>
+            <details><summary>Chi tiết route</summary>
+              <div class="coverage-reason">{{ item.coverage.reason }}</div>
+              <div class="sub">{{ item.auth_context_labels|join(' · ') or 'Chưa lưu ngữ cảnh' }}</div>
+              {% for source in item.sources %}<span class="tool-tag">{{ source }}</span>{% endfor %}
+              <span class="seed-tag {{ item.seed_class }}">{{ item.seed_label }}</span>
+            </details>
+          </td>
+          <td>{% if item.passive_run_id %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=item.passive_run_id) }}">Đã ghi nhận · lượt #{{ item.passive_run_number }}</a>{% if item.passive_auth_kind == 'public' %}<div class="sub">Công khai</div>{% elif item.passive_auth_kind == 'authenticated' %}<div class="sub">Có tài khoản</div>{% endif %}{% else %}<span class="sub">Chưa xác định</span>{% endif %}</td>
+          <td>{% if item.active_run_id %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=item.active_run_id) }}">Đã gửi ở lượt #{{ item.active_run_number }}</a>{% if item.active_auth_kind == 'public' %}<div class="sub">Công khai</div>{% elif item.active_auth_kind == 'authenticated' %}<div class="sub">Có tài khoản</div>{% endif %}{% else %}<span class="sub">Chưa có bằng chứng gửi yêu cầu Active</span>{% endif %}</td>
+          <td>{% for receipt in item.request_value_history %}{% for sample in receipt.samples %}<div class="sub">#{{ receipt.run_number }} · {{ sample.location }}: <span class="mono">{{ sample.value }}{% if sample.http_statuses %} · HTTP {{ sample.http_statuses|join(', ') }}{% endif %}</span></div>{% endfor %}{% if receipt.masked_count %}<div class="sub">#{{ receipt.run_number }}: đã che {{ receipt.masked_count }} giá trị</div>{% endif %}{% if receipt.truncated %}<div class="sub">Dữ liệu chưa đầy đủ</div>{% endif %}{% endfor %}{% for payload in item.payload_history %}<div class="sub">#{{ payload.run_number }}: <span class="mono">{{ payload.value }}</span> <a href="{{ url_for('finding_detail', project_id=project.id, finding_id=payload.finding_id) }}">Xem phát hiện</a></div>{% endfor %}{% if item.latest_route_result %}{% set result = item.latest_route_result %}{% if result.finding_count %}{{ result.finding_count }} phát hiện liên quan{% elif item.latest_route_evidence_incomplete %}Chưa đủ dữ liệu{% else %}Chưa ghi nhận phát hiện{% endif %}<div class="sub">Lượt #{{ item.latest_route_run_number }}{% if result.active_http_status_labels %} · Active: {{ result.active_http_status_labels|join(', ') }}{% elif result.http_status_labels %} · Khám phá: {{ result.http_status_labels|join(', ') }}{% endif %}</div>{% if result.request_rule_ids %}<div class="sub">Rule gửi yêu cầu: {{ result.request_rule_ids|join(', ') }}</div>{% endif %}{% else %}<span class="sub">Chưa có dữ liệu</span>{% endif %}
+            {% if item.historical_findings %}<details><summary>Phát hiện từng ghi nhận · {{ item.historical_findings|length }}</summary>{% for entry in item.historical_findings %}<div class="sub"><a href="{{ url_for('finding_detail', project_id=project.id, finding_id=entry.finding.id) }}">{{ entry.finding.title }}</a> · lượt #{{ entry.run_number }}</div>{% endfor %}</details>{% endif %}{% if not item.expanded and has_dast_history %}<div><a class="run-link" href="{{ inventory_url('endpoint-' ~ item.record.id, inventory_row=item.record.id) }}">Xem bằng chứng</a></div>{% endif %}</td>
+          <td>{% if item.first_seen_number %}<div class="sub">Lần đầu: #{{ item.first_seen_number }}</div>{% endif %}{% if item.last_seen_number %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=item.record.last_seen_run_id) }}">Lượt #{{ item.last_seen_number }}</a>{% else %}<span class="sub">Chưa có lượt ZAP</span>{% endif %}</td>
         </tr>
       {% else %}
         <tr><td colspan="7" class="empty-inventory">Chưa có endpoint phù hợp. Chạy Code Scan hoặc DAST hoàn tất cho project này để tạo inventory.</td></tr>
@@ -71,42 +79,61 @@
       </tbody>
     </table>
   </div>
-  <div id="inventory-empty-filter" class="empty-inventory" hidden>Không có endpoint khớp bộ lọc.</div>
+  {% if not matches %}<div class="empty-inventory">Không có endpoint khớp bộ lọc.</div>{% endif %}
+  {% if endpoint_pages > 1 %}
+  <div class="scan-pagination">
+    <span>Trang {{ endpoint_page }} / {{ endpoint_pages }}</span><div>
+    {% if endpoint_page > 1 %}<a class="mini-btn" href="{{ inventory_url('endpoint-list', inventory_page=endpoint_page-1, inventory_row=none) }}">Trước</a>{% endif %}
+    {% if endpoint_page < endpoint_pages %}<a class="mini-btn" href="{{ inventory_url('endpoint-list', inventory_page=endpoint_page+1, inventory_row=none) }}">Tiếp</a>{% endif %}
+    </div>
+  </div>
+  {% endif %}
 </section>
 
+{% if has_dast_history and inventory_panel != 'requests' %}<p><a class="filter-chip" href="{{ inventory_url('inventory-requests', inventory_panel='requests') }}">Xem yêu cầu Active ngoài kế hoạch</a></p>{% endif %}
+{% if has_dast_history and inventory_panel != 'legacy' %}<p><a class="filter-chip" href="{{ inventory_url('inventory-legacy', inventory_panel='legacy') }}">Xem URL từ các lượt cũ</a></p>{% endif %}
+{% if inventory_panel == 'requests' %}
+<details class="panel inventory-panel" id="inventory-requests" open>
+  <summary><strong>URL chỉ ghi nhận từ yêu cầu Active · {{ unmatched_request_count }}</strong></summary>
+  <form class="inventory-filters" method="get" action="{{ url_for('dast_inventory', project_id=project.id, _anchor='inventory-requests') }}">
+    <input type="hidden" name="inventory_panel" value="requests">
+    <input type="search" name="probe_q" maxlength="160" value="{{ request.args.get('probe_q', '') }}" placeholder="Tìm method hoặc URL">
+    <button type="submit" class="mini-btn">Lọc</button></form>
+  <div class="inventory-table-wrap"><table class="inventory-table"><thead><tr><th>Phương thức</th><th>URL REQUEST</th><th>HTTP</th><th>LƯỢT ĐÃ GỬI</th></tr></thead><tbody>
+    {% for item in unmatched_requests %}<tr data-table-row><td>{{ item.method }}</td><td class="endpoint-path mono">{{ item.url }}</td><td>{{ item.http_statuses|join(', ') if item.http_statuses else 'Chưa lưu' }}</td><td>{% for run_id, number in item.runs.items() %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=run_id) }}">#{{ number }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% if not unmatched_requests %}<div class="empty-inventory">Không có URL khớp tìm kiếm.</div>{% endif %}
+</details>
+    {% if probe_pages > 1 %}<div class="scan-pagination"><span>Trang {{ probe_page }} / {{ probe_pages }}</span><div>
+    {% if probe_page > 1 %}<a class="mini-btn" href="{{ inventory_url('inventory-requests', probe_page=probe_page-1) }}">Trước</a>{% endif %}
+    {% if probe_page < probe_pages %}<a class="mini-btn" href="{{ inventory_url('inventory-requests', probe_page=probe_page+1) }}">Tiếp</a>{% endif %}</div></div>{% endif %}
+
+{% endif %}
+
+{% if inventory_panel == 'legacy' %}
+<details class="panel inventory-panel" id="inventory-legacy" open>
+  <summary><strong>URL lượt Active cũ cần đối chiếu nguồn · {{ legacy_discovery_count }}</strong></summary>
+  <form class="inventory-filters" method="get" action="{{ url_for('dast_inventory', project_id=project.id, _anchor='inventory-legacy') }}">
+    <input type="hidden" name="inventory_panel" value="legacy">
+    <input type="search" name="legacy_q" maxlength="160" value="{{ request.args.get('legacy_q', '') }}" placeholder="Tìm method hoặc URL">
+    <button type="submit" class="mini-btn">Lọc</button></form>
+  <div class="inventory-table-wrap"><table class="inventory-table"><thead><tr><th>Phương thức</th><th>URL</th><th>LƯỢT GHI NHẬN</th></tr></thead><tbody>
+    {% for item in legacy_discoveries %}<tr data-table-row><td>{{ item.method }}</td><td class="endpoint-path mono">{{ item.url }}</td><td>{% for run_id, number in item.runs.items() %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=run_id) }}">#{{ number }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% if not legacy_discoveries %}<div class="empty-inventory">Không có URL khớp tìm kiếm.</div>{% endif %}
+</details>
+    {% if legacy_pages > 1 %}<div class="scan-pagination"><span>Trang {{ legacy_page }} / {{ legacy_pages }}</span><div>
+    {% if legacy_page > 1 %}<a class="mini-btn" href="{{ inventory_url('inventory-legacy', legacy_page=legacy_page-1) }}">Trước</a>{% endif %}
+    {% if legacy_page < legacy_pages %}<a class="mini-btn" href="{{ inventory_url('inventory-legacy', legacy_page=legacy_page+1) }}">Tiếp</a>{% endif %}</div></div>{% endif %}
+
+{% endif %}
+
 <style>
-  .inventory-stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:14px}.inventory-stat{min-height:110px;padding:15px 16px;border:1px solid var(--line);border-radius:11px;background:var(--surface);box-shadow:var(--shadow)}.inventory-stat span{display:block;color:var(--muted);font:10px 'JetBrains Mono',monospace;letter-spacing:.08em}.inventory-stat strong{display:block;margin:9px 0 4px;color:var(--blue);font:600 25px 'JetBrains Mono',monospace}.inventory-stat small{color:var(--muted);font-size:10.5px;line-height:1.35}.inventory-note{margin-bottom:16px;padding:11px 13px;border:1px solid #cfe4fa;border-radius:9px;background:#f4faff;color:#4d5c73;font-size:12px;line-height:1.55}.inventory-note summary{cursor:pointer}.inventory-note div{margin-top:7px}.inventory-filters{display:flex;gap:7px;align-items:center;justify-content:flex-end}.inventory-filters input{width:240px}.inventory-filters select{max-width:170px}.inventory-table-wrap{overflow-x:auto}.inventory-table{min-width:1120px}.inventory-table th{white-space:nowrap}.inventory-table td{vertical-align:middle}.endpoint-path{max-width:330px;overflow-wrap:anywhere;color:var(--text);font-size:11.5px}.method-pill,.scope-tag,.seed-tag,.coverage-tag{display:inline-flex;align-items:center;border-radius:999px;padding:4px 7px;font-size:10px;font-weight:800;white-space:nowrap}.method-pill{min-width:48px;justify-content:center;background:#eef6ff;color:var(--blue)}.method-pill.post{background:#f7f0ff;color:#7657e8}.method-pill.put,.method-pill.patch{background:#fff7e8;color:#b27800}.method-pill.delete{background:#fff0f2;color:var(--crit)}.method-pill.options,.method-pill.head{background:#f2f4f7;color:#67758a}.scope-tag.target{background:#eaf8f1;color:var(--fixed)}.scope-tag.extra{background:#fff5eb;color:var(--high)}.scope-tag.auto{background:#f0f3ff;color:#6257c6}.seed-tag.ready{background:#eaf8f1;color:var(--fixed)}.seed-tag.manual{background:#fff7e8;color:#a76a00}.seed-tag.neutral{background:#f1f3f6;color:#657287}.coverage-tag.observed{background:#eaf8f1;color:var(--fixed)}.coverage-tag.not_observed{background:#edf4ff;color:#326bc3}.coverage-tag.needs_manual_input{background:#fff7e8;color:#a76a00}.coverage-tag.unknown{background:#f1f3f6;color:#657287}.coverage-reason{max-width:260px;margin-top:4px;color:var(--muted);font-size:10px;line-height:1.35}.run-link{font-size:11px;font-weight:700;color:var(--blue);text-decoration:none}.run-link:hover{text-decoration:underline}.empty-inventory{padding:22px 18px;color:var(--muted);font-size:12px;text-align:center}@media(max-width:1150px){.inventory-stats{grid-template-columns:repeat(3,1fr)}.inventory-filters{justify-content:flex-start;flex-wrap:wrap}.panel-head{align-items:flex-start;flex-direction:column}.inventory-filters input{width:min(300px,100%)}}@media(max-width:700px){.inventory-stats{grid-template-columns:repeat(2,1fr)}.inventory-stat{min-height:95px}.inventory-filters input{width:100%}}
+  .inventory-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}.inventory-stat{min-height:110px;padding:15px 16px;border:1px solid var(--line);border-radius:11px;background:var(--surface);box-shadow:var(--shadow)}.inventory-stat span{display:block;color:var(--muted);font:10px 'JetBrains Mono',monospace;letter-spacing:.08em}.inventory-stat strong{display:block;margin:9px 0 4px;color:var(--blue);font:600 25px 'JetBrains Mono',monospace}.inventory-stat small{color:var(--muted);font-size:10.5px;line-height:1.35}.inventory-note{margin-bottom:16px;padding:11px 13px;border:1px solid #cfe4fa;border-radius:9px;background:#f4faff;color:#4d5c73;font-size:12px;line-height:1.55}.inventory-note summary{cursor:pointer}.inventory-note div{margin-top:7px}.inventory-filters{display:flex;gap:7px;align-items:center;justify-content:flex-end}.inventory-filters input{width:240px}.inventory-filters select{max-width:170px}.inventory-table-wrap{overflow-x:auto}.inventory-table{min-width:980px}.inventory-table th{white-space:nowrap}.inventory-table td{vertical-align:middle}.endpoint-path{max-width:330px;overflow-wrap:anywhere;color:var(--text);font-size:11.5px}.method-pill,.scope-tag,.seed-tag,.coverage-tag{display:inline-flex;align-items:center;border-radius:999px;padding:4px 7px;font-size:10px;font-weight:800;white-space:nowrap}.method-pill{min-width:48px;justify-content:center;background:#eef6ff;color:var(--blue)}.method-pill.post{background:#f7f0ff;color:#7657e8}.method-pill.put,.method-pill.patch{background:#fff7e8;color:#b27800}.method-pill.delete{background:#fff0f2;color:var(--crit)}.method-pill.options,.method-pill.head{background:#f2f4f7;color:#67758a}.scope-tag.target{background:#eaf8f1;color:var(--fixed)}.scope-tag.extra{background:#fff5eb;color:var(--high)}.scope-tag.auto{background:#f0f3ff;color:#6257c6}.seed-tag.ready{background:#eaf8f1;color:var(--fixed)}.seed-tag.manual{background:#fff7e8;color:#a76a00}.seed-tag.neutral{background:#f1f3f6;color:#657287}.coverage-tag.observed{background:#eaf8f1;color:var(--fixed)}.coverage-tag.not_observed{background:#edf4ff;color:#326bc3}.coverage-tag.needs_manual_input{background:#fff7e8;color:#a76a00}.coverage-tag.unknown{background:#f1f3f6;color:#657287}.coverage-reason{max-width:260px;margin-top:4px;color:var(--muted);font-size:10px;line-height:1.35}.run-link{font-size:11px;font-weight:700;color:var(--blue);text-decoration:none}.run-link:hover{text-decoration:underline}.empty-inventory{padding:22px 18px;color:var(--muted);font-size:12px;text-align:center}@media(max-width:1150px){.inventory-stats{grid-template-columns:repeat(3,1fr)}.inventory-filters{justify-content:flex-start;flex-wrap:wrap}.panel-head{align-items:flex-start;flex-direction:column}.inventory-filters input{width:min(300px,100%)}}@media(max-width:700px){.inventory-stats{grid-template-columns:repeat(2,1fr)}.inventory-stat{min-height:95px}.inventory-filters input{width:100%}}
+.inventory-panel>.inventory-note{margin:12px 16px}.inventory-panel>summary{cursor:pointer;padding:13px 16px}.inventory-panel [hidden]{display:none !important}
 </style>
 {% endblock %}
 {% block scripts %}
-<script>
-(() => {
-  const search = document.getElementById('inventory-search');
-  const source = document.getElementById('inventory-source');
-  const seed = document.getElementById('inventory-seed');
-  const coverage = document.getElementById('inventory-coverage');
-  const rows = Array.from(document.querySelectorAll('#inventory-body tr[data-search]'));
-  const count = document.getElementById('inventory-visible-count');
-  const empty = document.getElementById('inventory-empty-filter');
-  const apply = () => {
-    const term = (search.value || '').trim().toLowerCase();
-    const sourceValue = source.value.toLowerCase();
-    const seedValue = seed.value;
-    const coverageValue = coverage.value;
-    let visible = 0;
-    rows.forEach(row => {
-      const show = (!term || row.dataset.search.includes(term))
-        && (!sourceValue || row.dataset.source.includes(sourceValue))
-        && (!seedValue || row.dataset.seed === seedValue)
-        && (!coverageValue || row.dataset.coverage === coverageValue);
-      row.hidden = !show;
-      if (show) visible += 1;
-    });
-    count.textContent = String(visible);
-    empty.hidden = visible !== 0 || rows.length === 0;
-  };
-  [search, source, seed, coverage].forEach(control => control.addEventListener('input', apply));
-  source.addEventListener('change', apply); seed.addEventListener('change', apply); coverage.addEventListener('change', apply);
-})();
-</script>
+<script src="{{ url_for('static', filename='scan-detail.js') }}"></script>
+
 {% endblock %}

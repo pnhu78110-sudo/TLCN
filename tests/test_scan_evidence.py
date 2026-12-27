@@ -11,11 +11,35 @@ import pytest
 from dast.dast_preflight import _OPENAPI_PROBE
 from repository.route_inventory import collect_route_candidates, compare_routes, rank_route_guidance
 from scanning.scan_inventory import build_inventory, scanner_evidence, initial_repository_count
+from scanning.fingerprints import sast_fingerprint
 from scanning.severity_evidence import (normalized_scanner_severity, osv_severity,
                                         finding_admission_evidence, severity_evidence, scanner_evidence_receipt,
                                         scanner_evidence_state)
 from scanning.pipeline import (_zap_openapi_import_summary, ScannerError, _scanner_result_list,
                       run_bandit, run_osv_scanner, run_semgrep)
+
+
+def test_repeated_sast_snippets_preserve_distinct_locations():
+    from scanning.fingerprints import sast_occurrence_fingerprints
+    def finding(line):
+        return {"tool": "semgrep", "file_path": "app.py", "rule_id": "rule",
+                "raw": {"start": {"line": line, "col": 1}, "end": {"line": line, "col": 5},
+                        "extra": {"lines": "danger()"}}}
+    first = sast_occurrence_fingerprints([finding(4), finding(9), finding(9)])
+    moved = sast_occurrence_fingerprints([finding(8), finding(13)])
+    assert first[0] != first[1] and first[1] == first[2]
+    assert first[:2] == moved
+
+
+def test_sast_fingerprint_survives_a_source_line_move():
+    base = {
+        "tool": "semgrep", "file_path": "website/views.py", "rule_id": "python.sql-injection",
+        "title": "Potential SQL injection",
+        "raw": {"extra": {"lines": "cursor.execute(query)"}},
+    }
+    moved = {**base, "line_number": 81}
+    original = {**base, "line_number": 18}
+    assert sast_fingerprint(original) == sast_fingerprint(moved)
 
 
 @pytest.mark.parametrize("score,expected", [(None, "unknown"), (0, "unknown"), (3.9, "low"),
@@ -71,6 +95,17 @@ def test_bandit_skips_non_python_repository_without_running_the_binary(tmp_path,
     assert "Python" in findings.note
 
 
+def test_semgrep_uses_explicit_ruleset_when_metrics_are_off(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("pass\n", encoding="utf-8")
+    commands = []
+    monkeypatch.setenv("SEMGREP_SEND_METRICS", "off")
+    monkeypatch.setattr("scanning.pipeline._run_json_command",
+                        lambda cmd, *_: commands.append(cmd) or {"results": []})
+    assert run_semgrep(str(tmp_path)) == []
+    assert "--config=p/default" in commands[0]
+    assert "--metrics=off" in commands[0]
+
+
 def test_semgrep_skips_repository_without_recognised_source_without_running_the_binary(tmp_path, monkeypatch):
     (tmp_path / "README.md").write_text("documentation only", encoding="utf-8")
     monkeypatch.setattr("scanning.pipeline._run_json_command", lambda *_args, **_kwargs: pytest.fail("Semgrep must not run"))
@@ -91,9 +126,53 @@ def test_osv_runs_from_clone_and_marks_missing_dependency_source_not_applicable(
     findings = run_osv_scanner(str(tmp_path))
     assert findings == []
     assert findings.not_applicable is True
-    assert seen["command"] == ["osv-scanner", "--format", "json", "-r", "."]
+    assert seen["command"] == ["osv-scanner", "--format", "json", "--all-packages", "-r", "."]
     assert seen["cwd"] == str(tmp_path)
     assert "manifest" in findings.note
+
+
+def test_osv_all_packages_records_checked_source_without_inventing_findings(tmp_path, monkeypatch):
+    lockfile = tmp_path / 'requirements.txt'
+    lockfile.write_text('safe-package==1.0', encoding='utf-8')
+    data = {'results': [{'source': {'path': str(lockfile)}, 'packages': [
+        {'package': {'name': 'safe-package', 'version': '1.0', 'ecosystem': 'PyPI'}}]}]}
+    monkeypatch.setattr('scanning.pipeline._run_json_command', lambda *_args, **_kwargs: data)
+    findings = run_osv_scanner(str(tmp_path))
+    assert findings == []
+    assert findings.evidence['checked_sources'] == ['requirements.txt']
+    assert findings.evidence['scanned'] == []
+    inventory = build_inventory(str(tmp_path), {'osv-scanner': findings.evidence}, [str(tmp_path)], [])
+    assert inventory['tool_summaries']['osv-scanner']['checked_sources'] == ['requirements.txt']
+    assert inventory['files'][0]['status']['osv-scanner'] == 'chưa xác định'
+
+
+def test_osv_old_version_keeps_scan_but_does_not_claim_clean_source_coverage(tmp_path, monkeypatch):
+    lockfile = tmp_path / 'requirements.txt'
+    lockfile.write_text('demo==1.0', encoding='utf-8')
+    calls = []
+    def command(args, *_args, **_kwargs):
+        calls.append(args)
+        if '--all-packages' in args:
+            raise ScannerError('unknown flag: --all-packages')
+        return {'results': [{'source': {'path': str(lockfile)}, 'packages': [{
+            'package': {'name': 'demo', 'version': '1.0'},
+            'groups': [{'max_severity': 8.0, 'ids': ['CVE-demo']}]}]}]}
+    monkeypatch.setattr('scanning.pipeline._run_json_command', command)
+    findings = run_osv_scanner(str(tmp_path))
+    assert len(calls) == 2 and len(findings) == 1
+    assert findings.evidence['checked_sources'] == []
+
+
+def test_osv_relative_source_path_is_resolved_against_checkout(tmp_path, monkeypatch):
+    (tmp_path / 'requirements.txt').write_text('demo==1.0\n', encoding='utf-8')
+    data = {'results': [{'source': {'path': 'requirements.txt'}, 'packages': [{
+        'package': {'name': 'demo', 'version': '1.0', 'ecosystem': 'PyPI'},
+        'groups': [{'max_severity': 8.0, 'ids': ['CVE-demo']}]}]}]}
+    monkeypatch.setattr('scanning.pipeline._run_json_command', lambda *_args, **_kwargs: data)
+    findings = run_osv_scanner(str(tmp_path))
+    assert findings[0]['file_path'] == 'requirements.txt'
+    assert findings[0]['line_number'] == 1
+    assert findings.evidence['checked_sources'] == ['requirements.txt']
 
 
 def test_incremental_osv_keeps_only_dependency_sources_in_confirmed_scope(tmp_path, monkeypatch):
@@ -265,7 +344,8 @@ def test_sast_scope_summary_separates_default_dirs_from_remaining_files(tmp_path
     (tmp_path / "elsewhere.py").write_text("pass", encoding="utf-8")
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("git metadata", encoding="utf-8")
-    osv = scanner_evidence("osv-scanner", {"results": [{"source": {"path": "dist/package-lock.json"}}]}, str(tmp_path))
+    osv = scanner_evidence("osv-scanner", {"results": [{"source": {"path": "dist/package-lock.json"},
+                           "packages": [{"groups": [{"ids": ["CVE-test"]}]}]}]}, str(tmp_path))
     result = build_inventory(str(tmp_path), {"osv-scanner": osv}, [str(tmp_path / "src")], ["node_modules", "dist", ".git", "*.py"])
     summary = result["sast_scope_summary"]
     assert result["total"] == 4
@@ -410,3 +490,49 @@ def test_openapi_probe_restricts_unsafe_documents(paths, accepted, remaining):
         server.shutdown()
         server.server_close()
         worker.join()
+def test_inventory_keeps_more_than_three_thousand_files_by_default(tmp_path):
+    for index in range(3001):
+        (tmp_path / f"file-{index:04d}.txt").touch()
+    inventory = build_inventory(str(tmp_path), {}, [str(tmp_path)], [])
+    assert inventory["total"] == len(inventory["files"]) == 3001
+    assert not inventory["truncated"]
+
+
+
+def test_numbered_bandit_snippets_keep_identity_when_moved():
+    from scanning.fingerprints import sast_occurrence_fingerprints
+
+    def finding(line, snippet="assert permitted"):
+        return {
+            "tool": "bandit", "file_path": "checks.py", "rule_id": "B101", "line_number": line,
+            "raw": {"line_number": line, "code": f"{line} {snippet}"},
+        }
+
+    initial = sast_occurrence_fingerprints([finding(2), finding(5), finding(5)])
+    shifted = sast_occurrence_fingerprints([finding(12), finding(15)])
+    assert initial[:2] == shifted
+    assert initial[0] != initial[1] == initial[2]
+    assert sast_fingerprint(finding(2, "assert ready")) != initial[0]
+
+
+def test_osv_uses_lockfile_alongside_changed_manifest_only(tmp_path, monkeypatch):
+    manifest = tmp_path / "package.json"
+    manifest.touch()
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.touch()
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    other = nested / "package-lock.json"
+    other.touch()
+
+    def result(path):
+        return {"source": {"path": str(path)}, "packages": [{
+            "package": {"name": "demo", "version": "1.0"},
+            "groups": [{"max_severity": 9.1, "ids": ["CVE-demo"]}],
+            "vulnerabilities": [{"id": "CVE-demo"}],
+        }]}
+
+    monkeypatch.setattr("scanning.pipeline._run_json_command",
+                        lambda *_args, **_kwargs: {"results": [result(lockfile), result(other)]})
+    findings = run_osv_scanner(str(tmp_path), [str(manifest)])
+    assert [item["file_path"] for item in findings] == ["package-lock.json"]

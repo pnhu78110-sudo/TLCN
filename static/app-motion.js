@@ -11,7 +11,7 @@
     if (document.body.classList.contains("motion-leaving")) return;
     source?.classList.add("navigation-pending");
     document.body.classList.add("motion-leaving");
-    window.setTimeout(() => window.location.assign(destination), 145);
+    window.location.assign(destination);
   };
 
   window.SentriMotion = { navigate: leave };

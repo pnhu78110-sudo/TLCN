@@ -42,7 +42,7 @@ def send_otp_email(recipient: str, code: str, subject: str, purpose: str) -> Non
     port = _configured_smtp_port()
 
     if not all((host, username, password, sender)):
-        raise EmailDeliveryError("Chưa cấu hình SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD và SMTP_FROM")
+        raise EmailDeliveryError("Dịch vụ gửi email chưa sẵn sàng. Vui lòng liên hệ quản trị viên.")
 
     message = EmailMessage()
     message["Subject"] = subject

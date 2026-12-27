@@ -15,7 +15,9 @@ from scanning.pipeline import _stop_zap_container
 
 @pytest.mark.skipif(os.environ.get("SENTRIAI_TEST_ZAP_LIVE") != "1", reason="requires Docker and an existing ZAP image")
 def test_zap_cmd_exposes_local_api_during_automation(tmp_path):
-    plan = {"env": {"contexts": []}, "jobs": [{"type": "delay", "parameters": {"time": "120"}}]}
+    # ZAP requires a context even when this test sends no target request.
+    plan = {"env": {"contexts": [{"name": "SentriAI test", "urls": ["http://example.test"]}]},
+            "jobs": [{"type": "delay", "parameters": {"time": "120"}}]}
     (tmp_path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
     name = "sentriai-stop-test-" + uuid.uuid4().hex[:12]
     key = uuid.uuid4().hex

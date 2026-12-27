@@ -1,11 +1,12 @@
-import json
-from models import Base, ScanRun, Finding, FindingStatusLog
-from sqlalchemy import create_engine
+from models import Base, ScanRun, Finding
+from sqlalchemy import create_engine, and_, or_
 from sqlalchemy.orm import sessionmaker
+from services.finding_verification import _same_dast_configuration
+from scanning.code_scope import code_comparison_scope
 
 
 def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
-                         scan_profile: str | None = None) -> dict:
+                         scan_profile: str | None = None, *, through_run: ScanRun | None = None) -> dict:
     """
     So sánh 2 scan_run gần nhất của 1 project.
     Trả về dict: {"new": [...], "fixed": [...], "unchanged": [...]}
@@ -23,8 +24,14 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
     # Compare DAST only within the same profile.
     if scan_scope == "dast" and scan_profile and scan_profile != "legacy":
         query = query.filter(ScanRun.scan_profile == scan_profile)
+    if through_run is not None:
+        query = query.filter(
+            ScanRun.repository_generation == through_run.repository_generation,
+            or_(ScanRun.created_at < through_run.created_at,
+                and_(ScanRun.created_at == through_run.created_at, ScanRun.id <= through_run.id)),
+        )
     # Never compare findings across repository generations.
-    latest_observed = query.order_by(ScanRun.created_at.desc()).first()
+    latest_observed = query.order_by(ScanRun.created_at.desc(), ScanRun.id.desc()).first()
     if latest_observed is None:
         return {
             "new": [], "fixed": [], "unchanged": [], "is_partial": False,
@@ -32,15 +39,39 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
             "comparison_status": "no_completed_run",
         }
     runs = (query.filter(ScanRun.repository_generation == latest_observed.repository_generation)
-            .order_by(ScanRun.created_at.desc()).all())
+            .order_by(ScanRun.created_at.desc(), ScanRun.id.desc()).all())
+    if scan_scope == "dast" and latest_observed.scan_profile == "active":
+        from dast.saved_evidence_view import is_discovery_only_active
+
+        discovery_only = is_discovery_only_active(latest_observed)
+        runs = [run for run in runs if is_discovery_only_active(run) == discovery_only]
 
     # Incomplete scans never mark older findings fixed.
     latest_observed = runs[0] if runs else None
     if latest_observed and latest_observed.status in {"partial", "stopped"}:
         previous_completed = next((run for run in runs[1:] if run.status == "completed"), None)
+        if scan_scope == "dast" and (not previous_completed or not latest_observed.dast_target_snapshot
+                                     or not _same_dast_configuration(previous_completed, latest_observed)):
+            return {"new": [], "fixed": [], "unchanged": [], "is_partial": True,
+                    "comparison_status": "incomplete"}
+        if (scan_scope == "code" and previous_completed
+                and code_comparison_scope(previous_completed) != code_comparison_scope(latest_observed)):
+            return {"new": [], "fixed": [], "unchanged": [], "is_partial": True,
+                    "comparison_status": "incomplete"}
         latest_by_fp = {finding.fingerprint: finding for finding in latest_observed.findings}
         previous_by_fp = ({finding.fingerprint: finding for finding in previous_completed.findings}
                           if previous_completed else {})
+        if scan_scope == "code" and previous_completed:
+            from scanning.fingerprints import stored_sast_fingerprint
+            previous_bases = {stored_sast_fingerprint(item) for item in previous_completed.findings}
+            return {
+                "new": [item for fp, item in latest_by_fp.items() if fp not in previous_by_fp
+                        and (not stored_sast_fingerprint(item) or stored_sast_fingerprint(item) not in previous_bases)],
+                "fixed": [],
+                "unchanged": [item for fp, item in latest_by_fp.items() if fp in previous_by_fp],
+                "is_partial": True,
+                "comparison_status": "incomplete",
+            }
         return {
             "new": [finding for fp, finding in latest_by_fp.items() if fp not in previous_by_fp],
             "fixed": [],
@@ -64,28 +95,68 @@ def diff_latest_two_runs(session, project_id: int, scan_scope: str = "code",
 
     latest_run, previous_run = completed_runs[0], completed_runs[1]
 
-    if scan_scope == "dast":
-        # Historic runs without a target snapshot are not comparable.
-        fields = ("dast_target_snapshot", "dast_target_type", "dast_web_discovery", "dast_scan_preset")
-        if (not latest_run.dast_target_snapshot or not previous_run.dast_target_snapshot or
-                any(getattr(latest_run, field) != getattr(previous_run, field) for field in fields)):
-            return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
-                    "comparison_unavailable": True,
-                    "comparison_status": "configuration_changed"}
-        try:
-            latest_auth = json.loads(latest_run.dast_preflight_json or "{}")
-            previous_auth = json.loads(previous_run.dast_preflight_json or "{}")
-        except (TypeError, ValueError):
-            latest_auth, previous_auth = {}, {}
-        if (not latest_auth.get("auth_mode") or not previous_auth.get("auth_mode") or
-                any(latest_auth.get(field) != previous_auth.get(field)
-                    for field in ("auth_mode", "auth_status", "auth_verify_url"))):
-            return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
-                    "comparison_unavailable": True,
-                    "comparison_status": "configuration_changed"}
+    if scan_scope == "dast" and (not latest_run.dast_target_snapshot
+                                 or not _same_dast_configuration(previous_run, latest_run)):
+        return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
+                "comparison_unavailable": True, "comparison_status": "configuration_changed"}
+
+    if scan_scope == "code" and code_comparison_scope(previous_run) != code_comparison_scope(latest_run):
+        return {"new": [], "fixed": [], "unchanged": [], "is_partial": False,
+                "comparison_unavailable": True, "comparison_status": "configuration_changed"}
 
     latest_by_fp = {f.fingerprint: f for f in latest_run.findings}
     previous_by_fp = {f.fingerprint: f for f in previous_run.findings}
+
+    if scan_scope == "code":
+        from scanning.fingerprints import stored_sast_fingerprint
+        latest_bases = {stored_sast_fingerprint(f) for f in latest_run.findings}
+        previous_bases = {stored_sast_fingerprint(f) for f in previous_run.findings}
+        latest_counts, previous_counts = {}, {}
+        for item in latest_run.findings:
+            base = stored_sast_fingerprint(item)
+            if base:
+                latest_counts[base] = latest_counts.get(base, 0) + 1
+        for item in previous_run.findings:
+            base = stored_sast_fingerprint(item)
+            if base:
+                previous_counts[base] = previous_counts.get(base, 0) + 1
+        same_commit = bool(latest_run.commit_hash and latest_run.commit_hash == previous_run.commit_hash)
+        ambiguous = {base for base in latest_bases & previous_bases if base and
+                     not same_commit and (latest_counts[base] > 1 or previous_counts[base] > 1)}
+        collision_fingerprints = set()
+        if same_commit:
+            for findings in (latest_run.findings, previous_run.findings):
+                positions = {}
+                for item in findings:
+                    if item.tool in {'bandit', 'semgrep'} and item.fingerprint:
+                        positions.setdefault(item.fingerprint, set()).add(
+                            (item.tool, item.file_path, item.line_number, item.rule_id))
+                collision_fingerprints.update(fp for fp, locations in positions.items() if len(locations) > 1)
+        def occurrence(item):
+            if not item.file_path or item.line_number is None:
+                return None
+            return (item.tool, item.fingerprint, item.file_path, item.line_number, item.rule_id)
+        old_occurrences = {occurrence(item) for item in previous_run.findings
+                           if item.fingerprint in collision_fingerprints and occurrence(item)}
+        collision_matches = [item for item in latest_run.findings
+                             if item.fingerprint in collision_fingerprints and occurrence(item) in old_occurrences]
+        collision_unmatched = [item for item in latest_run.findings
+                               if item.fingerprint in collision_fingerprints and item not in collision_matches]
+        # A changed rank among identical snippets cannot establish new/fixed.
+        new_findings = [f for fp, f in latest_by_fp.items()
+                        if fp not in collision_fingerprints and fp not in previous_by_fp and
+                        (not stored_sast_fingerprint(f) or stored_sast_fingerprint(f) not in previous_bases)]
+        fixed_findings = [f for fp, f in previous_by_fp.items()
+                          if fp not in collision_fingerprints and fp not in latest_by_fp and
+                          (not stored_sast_fingerprint(f) or stored_sast_fingerprint(f) not in latest_bases)]
+        unchanged_findings = [f for fp, f in latest_by_fp.items()
+                              if fp not in collision_fingerprints and stored_sast_fingerprint(f) not in ambiguous and
+                              (fp in previous_by_fp or
+                               (stored_sast_fingerprint(f) and stored_sast_fingerprint(f) in previous_bases))]
+        return {"new": new_findings, "fixed": fixed_findings, "unchanged": unchanged_findings + collision_matches,
+                "ambiguous_count": sum(1 for item in latest_run.findings
+                                       if stored_sast_fingerprint(item) in ambiguous) + len(collision_unmatched),
+                "is_partial": False, "comparison_status": "comparable"}
 
     new_findings = [
         f for fp, f in latest_by_fp.items() if fp not in previous_by_fp
@@ -126,7 +197,7 @@ def apply_diff_to_status(session, project_id: int, changed_by_user_id: int | Non
 
 # Manual diff demo
 if __name__ == "__main__":
-    from models import User, Team, TeamMember, Project
+    from models import User, Team, Project
 
     engine = create_engine("sqlite:///demo_diff.db", echo=False)
     Base.metadata.create_all(engine)

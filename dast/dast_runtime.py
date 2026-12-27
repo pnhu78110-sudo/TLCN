@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import subprocess
 import time
+import secrets
+
+from core.task_lifetime import job_lifetime
+from scanning.scan_errors import ScanStopped
 
 
 _CACHE_SECONDS = 15
@@ -16,7 +20,30 @@ _cached_status: dict | None = None
 _cached_at = 0.0
 
 
-def ensure_zap_image_available(image: str, *, timeout: int = 480) -> str:
+def preparation_command(command, *, timeout, env=None, input=None, **options):
+    """Use the worker's stop checks for a CLI wait, including owned probe containers."""
+    lifetime = job_lifetime.get()
+    runner = getattr(lifetime, "runner", None)
+    if runner is None:
+        return subprocess.run(command, timeout=timeout, env=env, input=input, **options)
+
+    cleanup = None
+    if command[:2] == ["docker", "run"]:
+        name = "sentriai-probe-" + secrets.token_hex(16)
+        command = [*command[:2], "--name", name, *command[2:]]
+
+        def cleanup(_snapshot):
+            removed = subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10)
+            return removed.returncode == 0
+
+    result, stopped = runner(command, timeout=timeout, env=env, on_stop=cleanup,
+                             input_text=input, preparing=True)
+    if stopped:
+        raise ScanStopped()
+    return result
+
+
+def ensure_zap_image_available(image: str, *, timeout: int = 480, bound_wait=None) -> str:
     """Ensure the configured, pinned ZAP image is local before a scan starts.
 
     ``docker run`` does pull a missing image automatically, but combining that
@@ -31,9 +58,9 @@ def ensure_zap_image_available(image: str, *, timeout: int = 480) -> str:
     if not image:
         raise RuntimeError("Chưa cấu hình ZAP Docker image.")
     try:
-        inspected = subprocess.run(
+        inspected = preparation_command(
             ["docker", "image", "inspect", image],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=bound_wait(20) if bound_wait else 20,
         )
     except FileNotFoundError as error:
         raise RuntimeError("Không tìm thấy Docker CLI để chuẩn bị ZAP image.") from error
@@ -44,14 +71,17 @@ def ensure_zap_image_available(image: str, *, timeout: int = 480) -> str:
     if inspected.returncode == 0:
         return "present"
 
+    pull_timeout = max(60, int(timeout))
+    if bound_wait:
+        pull_timeout = bound_wait(pull_timeout)
     try:
-        pulled = subprocess.run(
+        pulled = preparation_command(
             ["docker", "pull", image],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=max(60, int(timeout)),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=pull_timeout,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(
-            f"Tải ZAP image lần đầu chưa xong sau {max(60, int(timeout))} giây. "
+            f"Tải ZAP image lần đầu chưa xong sau {pull_timeout:g} giây. "
             "Kiểm tra mạng Docker rồi quét lại; các lần sau sẽ dùng image đã tải."
         ) from error
     except (FileNotFoundError, OSError) as error:
@@ -76,13 +106,13 @@ def docker_runtime_status(*, force: bool = False, timeout: int = 4) -> dict:
         return dict(_cached_status)
 
     try:
-        result = subprocess.run(
+        result = preparation_command(
             ["docker", "info", "--format", "{{.OSType}}|{{.ServerVersion}}"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(1, int(timeout)),
+            timeout=max(0.01, timeout),
         )
     except FileNotFoundError:
         status = {

@@ -1,0 +1,40 @@
+{% macro review_form(version) %}
+{% if current_role in ['owner','member'] %}
+{% if version and version.mode in ['quick','detail'] %}
+{% set saved = reviews.get(version.id, {}) %}
+{% set scores = saved.get('scores', {}) %}
+<details class="ai-review" id="review-{{ version.id }}" style="margin-top:10px">
+  <summary>Đánh giá phản hồi AI</summary>
+  <details style="margin:10px 0"><summary class="sub">Hướng dẫn chấm điểm</summary>
+    {% for key, title, basis, tips in review_criteria %}
+    <p><b>{{ title }}</b>{% for tip in tips %}<br>{{ loop.index0 }} · {{ tip }}{% endfor %}</p>
+    {% endfor %}
+    <p>Chọn “Chưa đủ dữ liệu” nếu thiếu bằng chứng hoặc chưa thử bản sửa. Có thể bỏ trống tiêu chí chưa chấm.</p>
+  </details>
+  <form method="POST" action="{{ url_for('save_ai_review', project_id=project.id, finding_id=finding.id, version_id=version.id) }}">
+    {% for key, title, basis, tips in review_criteria %}
+    <div class="review-row" role="group" aria-label="{{ title }}">
+      <div><b>{{ title }}</b><div class="sub">{{ basis }}</div></div>
+      <div class="review-options">
+        {% for value, label in [('0','0 · Không đạt'),('1','1 · Đạt một phần'),('2','2 · Đạt'),('unknown','Chưa đủ dữ liệu')] %}
+        <label><input type="radio" name="{{ key }}" value="{{ value }}" {% if scores.get(key) == value %}checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+    <p role="alert" class="sub" style="color:var(--crit)" {% if scores.get('safety') != '0' %}hidden{% endif %}>Giải pháp được đánh giá không an toàn. Cần xem xét lại trước khi áp dụng.</p>
+    <label>Nhận xét<textarea name="comment" maxlength="2000" rows="3" style="width:100%;display:block;margin:6px 0;resize:vertical">{{ saved.get('comment','') }}</textarea></label>
+    <button class="mini-btn" {% if not scores %}disabled{% endif %}>Lưu đánh giá</button>
+  </form>
+  {% if saved.useful and project.ai_share_mode != 'off' %}
+    {% if project.ai_share_mode == 'detailed' or '0' in scores.values() or '1' in scores.values() %}
+    <form method="POST" action="{{ url_for('generate_finding_remediation', project_id=project.id, finding_id=finding.id) }}" data-ai-action="{{ version.mode }}" data-review-version="{{ version.id }}" data-finding-id="{{ finding.id }}" style="margin-top:8px">
+      <input type="hidden" name="mode" value="{{ version.mode }}">
+      <button class="mini-btn">Tạo lại gợi ý theo phản hồi</button>
+    </form>
+    {% else %}<p class="sub">Chế độ tối thiểu chỉ gửi tiêu chí 0 hoặc 1 điểm.</p>{% endif %}
+  {% endif %}
+</details>
+{% else %}<p class="sub">Phản hồi cũ thiếu thông tin phiên bản để đánh giá.</p>{% endif %}
+{% endif %}
+{% endmacro %}

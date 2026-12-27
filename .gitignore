@@ -2,8 +2,13 @@ __pycache__/
 *.py[cod]
 .env
 *.db
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 demo_diff.db
 .pytest_cache/
 htmlcov/
 .venv/
 .gh_cli/
+/pass.txt

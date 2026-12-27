@@ -6,8 +6,12 @@ when the SQLAlchemy models evolve during the project.
 """
 
 import hashlib
+import json
+from types import SimpleNamespace
 
 from sqlalchemy import inspect, text
+from repository.repository_policy import repository_url_for_display
+from scanning.fingerprints import stored_sast_fingerprint
 
 
 def _add_column_if_missing(connection, table_name: str, column_name: str, ddl: str) -> None:
@@ -57,10 +61,187 @@ def _backfill_finding_evidence_hashes(connection) -> None:
         """), {"digest": digest, "id": row["id"]})
 
 
+def _migrate_sast_fingerprints(connection) -> None:
+    """Remove legacy source-line dependence from persisted SAST/SCA identities."""
+    required = {"id", "tool", "file_path", "rule_id", "title", "raw_output", "fingerprint"}
+    if not required.issubset({column["name"] for column in inspect(connection).get_columns("findings")}):
+        return
+    rows = connection.execute(text("""
+        SELECT id, tool, file_path, rule_id, title, raw_output, fingerprint
+        FROM findings
+        WHERE tool IN ('bandit', 'semgrep', 'osv-scanner')
+    """)).mappings().all()
+    for row in rows:
+        fingerprint = stored_sast_fingerprint(SimpleNamespace(**dict(row)))
+        if fingerprint and fingerprint != row["fingerprint"]:
+            connection.execute(text("""
+                UPDATE findings SET fingerprint = :fingerprint WHERE id = :id
+            """), {"fingerprint": fingerprint, "id": row["id"]})
+
+
+def _redact_legacy_repository_urls(connection) -> None:
+    """Remove embedded credentials/query strings from URLs saved by older versions."""
+    columns = {column["name"] for column in inspect(connection).get_columns("projects")}
+    if "repo_url" not in columns:
+        return
+    rows = connection.execute(text("SELECT id, repo_url FROM projects")).mappings().all()
+    for row in rows:
+        safe_value = repository_url_for_display(row["repo_url"])
+        if safe_value != row["repo_url"]:
+            connection.execute(
+                text("UPDATE projects SET repo_url = :repo_url WHERE id = :id"),
+                {"repo_url": safe_value, "id": row["id"]},
+            )
+
+
+def _rebuild_inventory_unique_constraint(connection) -> None:
+    """Align the SQLite inventory key with repository-generation isolation."""
+    expected = ["project_id", "repository_generation", "origin_scope", "target_key", "method", "path"]
+    if connection.dialect.name == "sqlite":
+        unique_indexes = connection.execute(text("PRAGMA index_list('dast_endpoint_inventory')")).all()
+        current = []
+        for index in unique_indexes:
+            if not index[2]:
+                continue
+            columns = connection.execute(text(f"PRAGMA index_info('{index[1]}')")).all()
+            current.append([column[2] for column in columns])
+    else:
+        current = [item.get("column_names") for item in
+                   inspect(connection).get_unique_constraints("dast_endpoint_inventory")]
+    if expected in current:
+        return
+
+    connection.execute(text("ALTER TABLE dast_endpoint_inventory RENAME TO _legacy_dast_endpoint_inventory"))
+    connection.execute(text("""
+        CREATE TABLE dast_endpoint_inventory (
+            id INTEGER NOT NULL PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            repository_generation INTEGER NOT NULL DEFAULT 1,
+            origin_scope VARCHAR(12) NOT NULL DEFAULT 'target',
+            target_key VARCHAR(600) NOT NULL DEFAULT '',
+            method VARCHAR(12) NOT NULL DEFAULT 'GET',
+            path VARCHAR(500) NOT NULL,
+            source_code INTEGER NOT NULL DEFAULT 0,
+            source_dast INTEGER NOT NULL DEFAULT 0,
+            source_site_tree INTEGER NOT NULL DEFAULT 0,
+            source_openapi INTEGER NOT NULL DEFAULT 0,
+            observed_by_zap INTEGER NOT NULL DEFAULT 0,
+            dynamic_path INTEGER NOT NULL DEFAULT 0,
+            seed_eligible INTEGER NOT NULL DEFAULT 0,
+            first_seen_run_id INTEGER,
+            last_seen_run_id INTEGER,
+            created_at DATETIME,
+            updated_at DATETIME,
+            CONSTRAINT uq_dast_endpoint_inventory_route UNIQUE
+                (project_id, repository_generation, origin_scope, target_key, method, path),
+            FOREIGN KEY(project_id) REFERENCES projects (id)
+        )
+    """))
+    connection.execute(text("""
+        INSERT INTO dast_endpoint_inventory (
+            id, project_id, repository_generation, origin_scope, target_key, method, path,
+            source_code, source_dast, source_site_tree, source_openapi, observed_by_zap,
+            dynamic_path, seed_eligible, first_seen_run_id, last_seen_run_id, created_at, updated_at
+        )
+        SELECT
+            id, project_id, repository_generation, origin_scope, target_key, method, path,
+            source_code, source_dast, source_site_tree, source_openapi, observed_by_zap,
+            dynamic_path, seed_eligible, first_seen_run_id, last_seen_run_id, created_at, updated_at
+        FROM _legacy_dast_endpoint_inventory
+    """))
+    connection.execute(text("DROP TABLE _legacy_dast_endpoint_inventory"))
+    connection.execute(text(
+        "CREATE INDEX ix_dast_endpoint_inventory_project_id ON dast_endpoint_inventory (project_id)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX ix_dast_endpoint_inventory_repository_generation "
+        "ON dast_endpoint_inventory (repository_generation)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX ix_dast_endpoint_inventory_origin_scope ON dast_endpoint_inventory (origin_scope)"
+    ))
+    connection.execute(text(
+        "CREATE INDEX ix_dast_endpoint_inventory_target_key ON dast_endpoint_inventory (target_key)"
+    ))
+
+
+def _drop_empty_legacy_ai_review_table(connection) -> None:
+    """Remove only the unused zero-row table left by an earlier AI-review design."""
+    tables = set(inspect(connection).get_table_names())
+    if "ai_explanation_reviews" not in tables:
+        return
+    count = connection.execute(text("SELECT COUNT(*) FROM ai_explanation_reviews")).scalar_one()
+    if count == 0:
+        connection.execute(text("DROP TABLE ai_explanation_reviews"))
+
+
+def _rename_legacy_dast_deep_preset(connection) -> None:
+    """Rename the former eight-minute ``deep`` preset exactly once.
+
+    Earlier releases stored the eight-minute option as ``deep``.  The name is
+    now used for the twenty-minute profile, so changing existing rows without
+    a marker would also rewrite genuinely new scans after a later restart.
+    """
+    tables = set(inspect(connection).get_table_names())
+    if not {"projects", "scan_runs"} & tables:
+        return
+    connection.execute(text("""
+        CREATE TABLE IF NOT EXISTS schema_migration_markers (
+            name VARCHAR(100) NOT NULL PRIMARY KEY
+        )
+    """))
+    marker = "dast_preset_deep_8_to_advanced"
+    exists = connection.execute(
+        text("SELECT 1 FROM schema_migration_markers WHERE name = :name"), {"name": marker}
+    ).first()
+    if exists:
+        return
+
+    if "projects" in tables:
+        project_columns = {column["name"] for column in inspect(connection).get_columns("projects")}
+        if "dast_scan_preset" in project_columns:
+            connection.execute(text("""
+                UPDATE projects SET dast_scan_preset = 'advanced'
+                WHERE dast_scan_preset = 'deep'
+            """))
+
+    if "scan_runs" in tables:
+        run_columns = {column["name"] for column in inspect(connection).get_columns("scan_runs")}
+        if "dast_scan_preset" in run_columns:
+            connection.execute(text("""
+                UPDATE scan_runs SET dast_scan_preset = 'advanced'
+                WHERE dast_scan_preset = 'deep'
+            """))
+        if {"id", "dast_discovery_json"}.issubset(run_columns):
+            rows = connection.execute(text("""
+                SELECT id, dast_discovery_json FROM scan_runs
+                WHERE dast_discovery_json IS NOT NULL AND dast_discovery_json != ''
+            """)).mappings().all()
+            for row in rows:
+                try:
+                    discovery = json.loads(row["dast_discovery_json"])
+                except (TypeError, ValueError):
+                    continue
+                metadata = discovery.get("scan_metadata") if isinstance(discovery, dict) else None
+                if not isinstance(metadata, dict) or metadata.get("preset") != "deep":
+                    continue
+                metadata["preset"] = "advanced"
+                connection.execute(text("""
+                    UPDATE scan_runs SET dast_discovery_json = :payload WHERE id = :id
+                """), {"payload": json.dumps(discovery, ensure_ascii=False), "id": row["id"]})
+
+    connection.execute(
+        text("INSERT INTO schema_migration_markers (name) VALUES (:name)"), {"name": marker}
+    )
+
+
 def migrate_schema(engine) -> None:
     """Upgrade the local schema without deleting existing scan history."""
     with engine.begin() as connection:
         tables = set(inspect(connection).get_table_names())
+        if (engine.dialect.name == "sqlite" and "findings" in tables
+                and any(column["name"] == "scan_run_id" for column in inspect(connection).get_columns("findings"))):
+            connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_findings_scan_run_id ON findings (scan_run_id)")
         if "users" in tables:
             # Existing demo/users predate email verification and remain usable.
             _add_column_if_missing(connection, "users", "is_email_verified",
@@ -68,12 +249,25 @@ def migrate_schema(engine) -> None:
         if "email_verification_otps" in tables:
             _add_column_if_missing(connection, "email_verification_otps", "purpose",
                                    "purpose VARCHAR(30) NOT NULL DEFAULT 'verify_email'")
+            _add_column_if_missing(connection, "email_verification_otps", "registration_nonce_hash",
+                                   "registration_nonce_hash VARCHAR(64)")
+            _add_column_if_missing(connection, "email_verification_otps", "pending_password_hash",
+                                   "pending_password_hash VARCHAR(255)")
+            _add_column_if_missing(connection, "email_verification_otps", "pending_name",
+                                   "pending_name VARCHAR(100)")
+        if "finding_status_log" in tables:
+            _add_column_if_missing(connection, "finding_status_log", "verification_run_id",
+                                   "verification_run_id INTEGER REFERENCES scan_runs(id) ON DELETE SET NULL")
         if "scan_runs" in tables:
+            _add_column_if_missing(connection, "scan_runs", "task_limit_seconds", "task_limit_seconds INTEGER")
+            _add_column_if_missing(connection, "scan_runs", "task_end_reason", "task_end_reason VARCHAR(24)")
+            _add_column_if_missing(connection, "scan_runs", "task_timing_json", "task_timing_json TEXT")
             _add_column_if_missing(connection, "scan_runs", "display_order", "display_order INTEGER")
             _add_column_if_missing(connection, "scan_runs", "repository_generation",
                                    "repository_generation INTEGER NOT NULL DEFAULT 1")
             _add_column_if_missing(connection, "scan_runs", "code_scan_include_paths", "code_scan_include_paths TEXT")
             _add_column_if_missing(connection, "scan_runs", "code_scan_exclude_paths", "code_scan_exclude_paths TEXT")
+            _add_column_if_missing(connection, "scan_runs", "code_scan_include_tests", "code_scan_include_tests INTEGER")
             _add_column_if_missing(connection, "scan_runs", "code_coverage_json", "code_coverage_json TEXT")
             _add_column_if_missing(connection, "scan_runs", "scan_mode",
                                    "scan_mode VARCHAR(20) NOT NULL DEFAULT 'full'")
@@ -112,11 +306,20 @@ def migrate_schema(engine) -> None:
                                    "source_site_tree INTEGER NOT NULL DEFAULT 0")
             _add_column_if_missing(connection, "dast_endpoint_inventory", "repository_generation",
                                    "repository_generation INTEGER NOT NULL DEFAULT 1")
+            if engine.dialect.name == "sqlite":
+                _rebuild_inventory_unique_constraint(connection)
         if "projects" in tables:
+            _add_column_if_missing(connection, "projects", "ai_share_mode",
+                                   "ai_share_mode VARCHAR(20) NOT NULL DEFAULT 'minimal'")
+            _add_column_if_missing(connection, "projects", "ai_policy_revision",
+                                   "ai_policy_revision INTEGER NOT NULL DEFAULT 1")
+            _redact_legacy_repository_urls(connection)
             _add_column_if_missing(connection, "projects", "repository_generation",
                                    "repository_generation INTEGER NOT NULL DEFAULT 1")
             _add_column_if_missing(connection, "projects", "webhook_public_base_url", "webhook_public_base_url VARCHAR(500)")
             _add_column_if_missing(connection, "projects", "code_scan_include_paths", "code_scan_include_paths TEXT NOT NULL DEFAULT ''")
+            _add_column_if_missing(connection, "projects", "code_scan_include_tests",
+                                   "code_scan_include_tests INTEGER NOT NULL DEFAULT 0")
             _add_column_if_missing(connection, "projects", "code_scan_exclude_paths", "code_scan_exclude_paths TEXT NOT NULL DEFAULT 'node_modules,dist,build,.git,coverage,.venv,venv'")
             _add_column_if_missing(connection, "projects", "dast_target_url", "dast_target_url VARCHAR(500)")
             _add_column_if_missing(connection, "projects", "dast_extra_origin", "dast_extra_origin VARCHAR(500)")
@@ -146,6 +349,7 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "projects", "dast_auth_token_path", "dast_auth_token_path VARCHAR(200) DEFAULT 'token'")
             _add_column_if_missing(connection, "projects", "dast_auth_header_name", "dast_auth_header_name VARCHAR(100) DEFAULT 'Authorization'")
             _add_column_if_missing(connection, "projects", "dast_auth_header_prefix", "dast_auth_header_prefix VARCHAR(100) DEFAULT 'Bearer '")
+        _rename_legacy_dast_deep_preset(connection)
         if "findings" in tables:
             _add_column_if_missing(connection, "findings", "evidence_sha256", "evidence_sha256 VARCHAR(64)")
             _add_column_if_missing(connection, "findings", "occurrence_state", "occurrence_state VARCHAR(20) NOT NULL DEFAULT 'new'")
@@ -162,6 +366,7 @@ def migrate_schema(engine) -> None:
                           ELSE 0 END
                 """))
             _backfill_finding_evidence_hashes(connection)
+            _migrate_sast_fingerprints(connection)
         if "ai_explanation_versions" in tables:
             _add_column_if_missing(connection, "ai_explanation_versions", "input_hash",
                                    "input_hash VARCHAR(64)")
@@ -177,3 +382,4 @@ def migrate_schema(engine) -> None:
             _add_column_if_missing(connection, "ai_explanation_versions", "citation_ids", "citation_ids VARCHAR(200)")
         if "ai_chat_messages" in tables:
             _add_column_if_missing(connection, "ai_chat_messages", "source_kind", "source_kind VARCHAR(40)")
+        _drop_empty_legacy_ai_review_table(connection)

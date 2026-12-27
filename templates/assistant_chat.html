@@ -1,44 +1,44 @@
 {% extends "base.html" %}
 {% set active = 'assistant' %}
 {% block content %}
-<div class="page-heading"><div><div class="eyebrow">GEMINI SECURITY ASSISTANT</div><h2>Hỏi AI về bảo mật project</h2><p>Trợ lý dùng dữ liệu project đã chọn lọc để hỗ trợ phân tích và khắc phục.</p></div></div>
+<div class="page-heading"><div><div class="eyebrow">GEMINI SECURITY ASSISTANT</div><h2>Hỏi AI về bảo mật dự án</h2><p>Trợ lý dùng dữ liệu project đã chọn lọc để hỗ trợ phân tích và khắc phục.</p></div></div>
 
 {% macro source_label(kind) -%}
   {% if kind == 'runtime_readiness' %}Nguồn: Code Scan/manifest · không gọi Gemini
   {% elif kind == 'repository_run_card' %}Nguồn: metadata GitHub công khai · không gọi Gemini
-  {% elif kind == 'gemini_finding_context' %}Gemini · ngữ cảnh finding đã rút gọn · tham khảo
+  {% elif kind == 'gemini_finding_context' %}Gemini · ngữ cảnh phát hiện đã rút gọn · tham khảo
   {% elif kind == 'gemini_project_context' %}Gemini · ngữ cảnh project đã rút gọn · tham khảo
   {% else %}Phản hồi cũ · chưa lưu nguồn phản hồi riêng
   {% endif %}
 {%- endmacro %}
 
 <div class="panel" style="max-width:920px">
-  <div class="panel-head"><div><h2>Trợ lý AppSec</h2><div class="sub">Chỉ dùng cho phân tích phòng thủ. Không cung cấp hướng dẫn khai thác.</div></div><span class="tool-tag">{{ project.name }}</span></div>
+  <div class="panel-head"><div><h2>Trợ lý bảo mật AI</h2><div class="sub">Hỗ trợ phân tích phòng thủ.</div></div><span class="tool-tag">{{ project.name }}</span></div>
   <details data-ai-trust style="margin:12px 16px 0;padding:10px 12px;border:1px solid rgba(55,124,255,.2);border-radius:8px;background:rgba(55,124,255,.035)">
     <summary style="cursor:pointer;font-weight:700">Nguồn trả lời và cách kiểm chứng</summary>
     <div class="sub" style="display:grid;gap:7px;margin-top:9px;line-height:1.55">
       <div><b>Bằng chứng project:</b> metadata Code Scan/DAST, manifest/README và finding đã lưu. Phân tích tại finding phải có citation <span class="mono">[E...]</span> để mở evidence tương ứng.</div>
       <div><b>Kiến thức nền:</b> <span class="mono">{{ gemini_model }}</span> do Google cung cấp qua API. Google không công bố đầy đủ tập dữ liệu huấn luyện, nên kiến thức nền không được dùng làm bằng chứng. <a href="https://ai.google.dev/gemini-api/docs/models" target="_blank" rel="noopener">Tài liệu mô hình ↗</a></div>
-      <div><b>Tài liệu tham khảo theo loại finding:</b> <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener">OWASP Top 10 ↗</a> · <a href="https://cwe.mitre.org/" target="_blank" rel="noopener">MITRE CWE ↗</a> · <a href="https://osv.dev/" target="_blank" rel="noopener">OSV ↗</a></div>
+      <div><b>Tài liệu tham khảo chung:</b> <a href="https://owasp.org/www-project-top-ten/" target="_blank" rel="noopener">OWASP Top 10 ↗</a> · <a href="https://cwe.mitre.org/" target="_blank" rel="noopener">MITRE CWE ↗</a> · <a href="https://osv.dev/" target="_blank" rel="noopener">OSV ↗</a></div>
     </div>
   </details>
   <div style="margin:10px 16px 0;padding:10px 12px;border:1px solid rgba(55,124,255,.18);border-radius:8px;background:rgba(55,124,255,.045)">
     <div style="font-weight:700;font-size:13px">DAST</div>
     <div style="display:flex;flex-wrap:wrap;gap:6px">
-      <button type="button" class="dast-ai-question" data-question="Cho tôi lệnh PowerShell để clone, cài dependency và chạy repository này. Đặt từng lệnh có căn cứ trong code block; sau đó nêu URL cần lấy từ log để cấu hình DAST.">Lệnh chạy repo</button>
+      <button type="button" class="dast-ai-question" data-question="Cho tôi lệnh PowerShell để clone, cài dependency và chạy repository này. Đặt từng lệnh có căn cứ trong code block; sau đó nêu URL cần lấy từ log để cấu hình DAST.">Hướng dẫn chạy dự án</button>
       <button type="button" class="dast-ai-question" data-question="Dựa vào dữ liệu project hiện có, hướng dẫn tôi cấu hình DAST có đăng nhập. Nêu rõ mục nào đã có bằng chứng và mục nào tôi phải tự kiểm tra.">Gợi ý cấu hình DAST</button>
-      <button type="button" class="dast-ai-question" data-question="Các URL đăng nhập và URL kiểm tra phiên nào được source code gợi ý? Giải thích vì sao không được xem đó là đã xác minh.">Giải thích URL gợi ý</button>
-      <button type="button" class="dast-ai-question" data-question="Dựa vào trạng thái DAST gần nhất, vì sao xác minh đăng nhập có thể thất bại và tôi nên kiểm tra theo thứ tự nào?">Chẩn đoán đăng nhập</button>
-      <button type="button" class="dast-ai-question" data-question="Dựa vào endpoint inventory và lượt DAST gần nhất, hãy nêu phần nào đã được ZAP quan sát, phần nào chưa quan sát hoặc cần request mẫu. Sau đó chọn một bước an toàn để tăng độ phủ. Trả lời theo bốn mục: Đã xác minh, Cần bạn xác nhận, Bước tiếp theo, Giới hạn.">Độ phủ DAST</button>
-      <button type="button" class="dast-ai-question" data-question="Dựa vào finding DAST và evidence hiện có, hãy ưu tiên cách khắc phục ở backend hoặc cấu hình và cách kiểm chứng sau sửa. Không tạo payload và không khẳng định có thể khai thác nếu evidence chưa đủ.">Khắc phục alert DAST</button>
+      <button type="button" class="dast-ai-question" data-question="Các URL đăng nhập và URL kiểm tra phiên nào được source code gợi ý? Giải thích vì sao không được xem đó là đã xác minh.">Giải thích URL được đề xuất</button>
+      <button type="button" class="dast-ai-question" data-question="Dựa vào trạng thái DAST gần nhất, vì sao xác minh đăng nhập có thể thất bại và tôi nên kiểm tra theo thứ tự nào?">Kiểm tra lỗi đăng nhập DAST</button>
+      <button type="button" class="dast-ai-question" data-question="Dựa vào endpoint inventory và lượt DAST gần nhất, hãy nêu phần nào đã được ZAP quan sát, phần nào chưa quan sát hoặc cần request mẫu. Sau đó chọn một bước an toàn để tăng độ phủ. Trả lời theo bốn mục: Đã xác minh, Cần bạn xác nhận, Bước tiếp theo, Giới hạn.">Phạm vi DAST đã ghi nhận</button>
+      <button type="button" class="dast-ai-question" data-question="Dựa vào finding DAST và evidence hiện có, hãy ưu tiên cách khắc phục ở backend hoặc cấu hình và cách kiểm chứng sau sửa. Không tạo payload và không khẳng định có thể khai thác nếu evidence chưa đủ.">Gợi ý xử lý cảnh báo DAST</button>
     </div>
   </div>
   <div style="margin:10px 16px 0;padding:10px 12px;border:1px solid rgba(46,193,132,.22);border-radius:8px;background:rgba(46,193,132,.035)">
-    <div style="font-weight:700;font-size:13px">Finding và báo cáo</div>
+    <div style="font-weight:700;font-size:13px">Phát hiện và báo cáo</div>
     <div style="display:flex;flex-wrap:wrap;gap:6px">
-      <button type="button" class="dast-ai-question" data-question="Hãy tóm tắt lần quét gần nhất của repository hiện tại để tôi báo cáo. Nêu rõ nguồn Code Scan, DAST Baseline/Active nếu có, rủi ro cần ưu tiên, độ phủ/giới hạn và bước tiếp theo.">Tóm tắt lần quét</button>
-      <button type="button" class="dast-ai-question" data-question="Hãy lập kế hoạch ưu tiên sửa các finding hiện có theo evidence đã đối chiếu. Nêu hành động tiếp theo và cách kiểm chứng sau sửa; không tự nâng severity hoặc kết luận đã fix.">Kế hoạch ưu tiên sửa</button>
-      <button type="button" class="dast-ai-question" data-question="Hãy review diff sau sửa này theo các finding/evidence hiện có. Tôi sẽ dán diff bên dưới; không khẳng định đã fix nếu chưa test và quét lại.">Review diff sau sửa</button>
+      <button type="button" class="dast-ai-question" data-question="Hãy tóm tắt lần quét gần nhất của repository hiện tại để tôi báo cáo. Nêu rõ nguồn Code Scan, DAST Baseline/Active nếu có, rủi ro cần ưu tiên, độ phủ/giới hạn và bước tiếp theo.">Tóm tắt lượt quét</button>
+      <button type="button" class="dast-ai-question" data-question="Hãy lập kế hoạch ưu tiên sửa các finding hiện có theo evidence đã đối chiếu. Nêu hành động tiếp theo và cách kiểm chứng sau sửa; không tự nâng severity hoặc kết luận đã fix.">Lập kế hoạch khắc phục</button>
+      <button type="button" class="dast-ai-question" data-question="Hãy review diff sau sửa này theo các finding/evidence hiện có. Tôi sẽ dán diff bên dưới; không khẳng định đã fix nếu chưa test và quét lại.">Đánh giá thay đổi mã nguồn</button>
     </div>
   </div>
   <div id="chat-log" style="padding:16px;min-height:310px;max-height:520px;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
@@ -49,14 +49,14 @@
     {% endfor %}
   </div>
   <form id="chat-form" style="display:flex;gap:10px;padding:0 16px 16px">
-    <textarea id="chat-input" maxlength="1800" required placeholder="Nhập câu hỏi về finding hoặc project..." rows="2" style="flex:1;resize:vertical">{{ suggested_question or '' }}</textarea>
+    <textarea id="chat-input" maxlength="1800" required placeholder="Nhập câu hỏi về phát hiện hoặc dự án..." rows="2" style="flex:1;resize:vertical">{{ suggested_question or '' }}</textarea>
     <button id="chat-send" class="scan-btn" type="submit">Gửi</button>
   </form>
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
   const chatForm = document.getElementById('chat-form');
   const chatInput = document.getElementById('chat-input');
   const chatLog = document.getElementById('chat-log');
@@ -71,7 +71,7 @@
   const sourceLabel = (source) => ({
     runtime_readiness: 'Nguồn: Code Scan/manifest · không gọi Gemini',
     repository_run_card: 'Nguồn: metadata GitHub công khai · không gọi Gemini',
-    gemini_finding_context: 'Gemini · ngữ cảnh finding đã rút gọn · tham khảo',
+    gemini_finding_context: 'Gemini · ngữ cảnh phát hiện đã rút gọn · tham khảo',
     gemini_project_context: 'Gemini · ngữ cảnh project đã rút gọn · tham khảo',
   }[source] || '');
   const addBubble = (text, role, source = '') => {
@@ -93,10 +93,14 @@
   };
   chatForm.addEventListener('submit', async (event) => {
     event.preventDefault(); const message = chatInput.value.trim(); if (!message) return;
-    addBubble(message, 'user'); chatInput.value = ''; chatSend.disabled = true; chatSend.textContent = 'Đang hỏi...';
+    chatSend.disabled = true;
+    const approved = await window.SentriAIPreview.open({action:'chat', question:message});
+    if (!approved) { chatSend.disabled = false; return; }
+    const finalMessage = approved.question || message;
+    addBubble(finalMessage, 'user'); chatInput.value = ''; chatSend.disabled = true; chatSend.textContent = 'Đang hỏi...';
     const pending = addBubble('Trợ lý đang kiểm tra dữ liệu project...', 'assistant');
     try {
-      const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message})});
+      const response = await fetch('{{ url_for("assistant_chat_message", project_id=project.id) }}', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token() }}'}, body: JSON.stringify({message:finalMessage, ai_preview_token:approved.token})});
       const data = await response.json(); pending.remove();
       addBubble(data.answer || data.error || 'Không nhận được phản hồi từ AI.', 'assistant', data.source || '');
     } catch (error) { pending.remove(); addBubble('Không kết nối được với trợ lý AI. Hãy thử lại.', 'assistant'); }

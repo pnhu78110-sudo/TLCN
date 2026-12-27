@@ -5,9 +5,10 @@ from zoneinfo import ZoneInfo
 
 from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
+from sqlalchemy.orm import joinedload
 
 from models import AIFeedback, Finding, FindingComment, FindingStatusLog, Notification, Project
-from services.finding_verification import rescan_verification_state
+from services.finding_verification import CSP_REVIEW_PREFIX, rescan_verification_state
 
 
 _VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -265,7 +266,8 @@ def register_collaboration_routes(
         db_session = session_factory()
         project = db_session.get(Project, project_id)
         notifications = (db_session.query(Notification)
-                         .filter(Notification.project_id == project_id, Notification.user_id == current_user.id)
+                         .options(joinedload(Notification.finding).joinedload(Finding.scan_run))
+                         .filter_by(project_id=project_id, user_id=current_user.id)
                          .order_by(Notification.is_read.asc(), Notification.created_at.desc()).limit(80).all())
         return render_template("notifications.html", project=project, notifications=notifications)
 
@@ -274,10 +276,8 @@ def register_collaboration_routes(
     @project_access_required
     def read_all_notifications(project_id):
         db_session = session_factory()
-        notifications = db_session.query(Notification).filter(
-            Notification.project_id == project_id,
-            Notification.user_id == current_user.id,
-            Notification.is_read == 0,
+        notifications = db_session.query(Notification).filter_by(
+            project_id=project_id, user_id=current_user.id, is_read=0,
         ).all()
         for notification in notifications:
             notification.is_read = 1
@@ -316,6 +316,21 @@ def register_collaboration_routes(
             flash("Ghi chú phải có từ 1 đến 2000 ký tự.", "error")
         else:
             db_session.add(FindingComment(finding_id=finding.id, author_user_id=current_user.id, content=content))
+            members = project_assignable_members(db_session, finding.scan_run.project)
+            recipient_ids = {member.user_id for member in members if member.role == "owner"}
+            recipient_ids.update(member.user_id for member in members if member.user_id == finding.assignee_user_id)
+            recipient_ids.discard(current_user.id)
+            for user_id in recipient_ids:
+                notification = db_session.query(Notification).filter_by(
+                    user_id=user_id, project_id=project_id, finding_id=finding.id,
+                    kind="finding_comment", is_read=0,
+                ).first()
+                if not notification:
+                    notification = Notification(user_id=user_id, project_id=project_id,
+                                                finding_id=finding.id, kind="finding_comment")
+                    db_session.add(notification)
+                notification.message = f"{current_user.name} vừa trao đổi về finding: {finding.title[:240]}"
+                notification.created_at = datetime.now(timezone.utc)
             db_session.commit()
             flash("Đã lưu ghi chú xử lý.", "success")
         return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
@@ -376,7 +391,8 @@ def register_collaboration_routes(
                 db_session.add(FindingStatusLog(
                     finding_id=finding.id, old_status=old_status, new_status="in_progress",
                     changed_by=current_user.id,
-                    note=f"Không xác minh đã sửa: {verification['message']}",
+                    note="Không xác minh đã sửa: lượt quét lại vẫn ghi nhận finding.",
+                    verification_run_id=verification["run"].id,
                 ))
                 write_audit_log(
                     db_session, "finding.rescan_still_present", team_id=finding.scan_run.project.team_id,
@@ -391,7 +407,12 @@ def register_collaboration_routes(
                 db_session.commit()
                 flash(verification["message"], "error")
                 return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
-            if not verification["can_verify"]:
+            if verification.get("csp_review"):
+                if (request.form.get("csp_review_run") != str(verification["run"].id)
+                        or request.form.get("csp_review_confirm") != "1"):
+                    flash("Hãy xem lại lượt quét, cấu hình chung và header CSP trên phản hồi 2xx.", "error")
+                    return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
+            elif not verification["can_verify"]:
                 flash(verification["message"], "error")
                 return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
         if new_status == "in_progress" and (
@@ -414,10 +435,14 @@ def register_collaboration_routes(
             "ignored": f"Owner bỏ qua có lý do: {reason}",
             "new": f"Owner mở lại hàng chờ phân công: {reason}",
         }[new_status]
+        if new_status == "fixed" and verification.get("csp_review"):
+            review = verification["csp_review"]
+            decision = (f"{CSP_REVIEW_PREFIX}. Đã kiểm tra header 2xx riêng. "
+                        f"Còn {review['unmatched']}/{review['total']} vị trí chưa đối chiếu đủ. {reason}")
         db_session.add(FindingStatusLog(
             finding_id=finding.id, old_status=old_status, new_status=new_status,
             changed_by=current_user.id,
-            note=decision,
+            note=decision, verification_run_id=verification["run"].id if new_status == "fixed" else None,
         ))
         write_audit_log(
             db_session, f"finding.{new_status}", team_id=finding.scan_run.project.team_id,

@@ -11,57 +11,86 @@ có cái để xem ngay, không cần đợi webhook/scan thật chạy trước
 """
 
 import hashlib
-import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
 from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, parse_qsl
 
 from dotenv import load_dotenv
 
-from flask import Flask, render_template, redirect, url_for, request, abort, jsonify, flash, Response, session as flask_session
-from flask_login import login_required, current_user
-from sqlalchemy import create_engine, func
+from flask import Flask, redirect, url_for, request, abort, flash, session as flask_session
+from flask_login import current_user, login_required
+from sqlalchemy import create_engine, event, null
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker, scoped_session
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from models import (
     Base, User, Team, TeamMember, Project, ScanRun, Finding, FindingStatusLog,
-    AIChatMessage, AIUsageEvent, AuditLog, FindingComment, AIFeedback, Notification, AIExplanationVersion,
-    DastEndpointInventory, ScanToolRun, PendingCodeChange,
+    AuditLog, AIFeedback, Notification, AIExplanationVersion,
+    ScanToolRun, PendingCodeChange,
 )
 from core.db_migrations import migrate_schema
-from scanning.diff_logic import diff_latest_two_runs
+from core.task_lifetime import task_note, is_timeout
+from core.scan_display import VIETNAM_TZ, format_scan_duration, format_vietnam_time
+from core.security_hooks import (
+    apply_security_response_headers as _apply_security_response_headers,
+    csp_nonce,
+    csrf_token,
+    inject_csrf_fields,
+    request_too_large,
+    verify_csrf_token,
+)
 from scanning.pipeline import (run_full_scan, validate_dast_target, validate_dast_extra_origin,
-                      ScannerError, _redact_scan_diagnostic, _bootstrap_dast_endpoint_inventory,
-                      summarize_dast_failure, zap_semantic_alert_key)
+                      ScannerError, _redact_scan_diagnostic,
+                      dast_failure_notice, summarize_dast_failure, zap_semantic_alert_key)
 from core.auth import init_login, hash_password, get_user_role, \
     require_project_access, require_role
-from services.ai_service import (AIServiceError, chat_prompt, generate_gemini_text, scanner_guidance,
-                        finding_evidence_pack, generate_grounded_remediation, validate_evidence_citations,
+from services.ai_service import (AIServiceError, generate_gemini_text,
+                        finding_evidence_pack, generate_grounded_remediation, validate_evidence_citations, remediation_warnings,
                         project_assistant_prompt, remediation_request_bundle, remediation_prompt_version,
                         redact_sensitive_text, compact_assistant_reply)
-from core.security import (rate_limiter, client_address, environment_is_production,
-                           security_response_headers, validate_production_debug,
+from services.ai_quota import reserve_gemini_request
+from services.ai_policy import filter_detailed_text, finding_snapshot_hash, project_policy
+from core.security import (rate_limiter, SQLiteRateLimiter, client_address, environment_is_production,
+                           validate_production_debug,
                            validate_production_secret, trusted_proxy_hops)
-from core.secrets_store import encrypt_secret, decrypt_secret
-from scanning.severity_evidence import severity_evidence, scanner_evidence_state
-from repository.route_inventory import suggest_auth_urls
+from core.secrets_store import decrypt_secret
+from scanning.severity_evidence import (severity_evidence, scanner_evidence_state, is_scanner_diagnostic,
+                                        unverified_target_finding_count)
+from scanning.fingerprints import sast_fingerprint
 from dast.dast_runtime import docker_runtime_status
-from dast.dast_config import matches_current_dast_target
+from dast.dast_execution_policy import BASELINE_RESAVE, baseline_auth_blocked
+from dast.dast_auth_context import auth_context_label, saved_auth_kind
+from dast.dast_config import dast_preset_label, dast_preset_needs_reselection, effective_dast_scan_preset, matches_current_dast_target
 from dast.dast_readiness import check_dast_readiness
-from dast.dast_form_probe import FormProbeError
 from dast.dast_auth_auto import detect_dast_auth_configuration
-from dast.dast_endpoint_inventory import (coverage_state, endpoint_inventory_summary,
-                                     rebuild_endpoint_inventory_from_history)
+from dast.dast_coverage import _safe_comparison_display_url
+from dast.dast_endpoint_inventory import rebuild_endpoint_inventory_from_history
 from repository.repo_setup_guide import (RepositoryGuideError, cached_repository_setup_context,
                               cached_repository_setup_run_card, github_repository_identity,
                               repository_url_from_question)
 from repository.runtime_readiness import is_runtime_setup_question, render_runtime_setup_answer
+from repository.github_webhook import (
+    canonical_github_repo_url,
+    normalize_webhook_public_base_url,
+    verify_github_signature,
+    webhook_callback_url,
+)
+from repository.repository_policy import repository_url_for_display
+from services.ai_dast_context import _ai_dast_context
+from services.demo_seed import seed_demo_data
+from services.finding_summary import (
+    _finding_summary_groups,
+    _finding_summary_key,
+    _is_empty_stopped_result,
+    _summary_representatives,
+    evidence_backed_findings,
+)
 from services.reporting import ReportService
 from routes.auth_routes import register_auth_routes
 from routes.team_routes import register_team_routes
@@ -89,15 +118,21 @@ if _trusted_proxy_hops:
     )
 app.jinja_env.globals["severity_evidence"] = severity_evidence
 app.jinja_env.globals["scanner_evidence_state"] = scanner_evidence_state
+app.jinja_env.filters["repository_url_display"] = repository_url_for_display
+app.jinja_env.filters["safe_discovery_url"] = _safe_comparison_display_url
+app.jinja_env.filters["task_note"] = task_note
+app.jinja_env.filters["dast_failure_notice"] = dast_failure_notice
+from core.task_lifetime import STATUS_LABELS as SCAN_STATUS_LABELS
+app.jinja_env.filters["scan_status_label"] = lambda status: SCAN_STATUS_LABELS.get(status, "Chưa xác định")
 
 # Workflow status is separate from scan comparison.
 FINDING_WORKFLOW_LABELS = {
     "new": "Chưa phân công",
     "assigned": "Chờ nhận việc",
     "in_progress": "Đang xử lý",
-    "reassignment_requested": "Yêu cầu giao lại",
+    "reassignment_requested": "Chờ phân công lại",
     "pending_verification": "Chờ xác minh",
-    "fixed": "Đã xác minh đã sửa",
+    "fixed": "Đã xác minh khắc phục",
     "ignored": "Bỏ qua có lý do",
 }
 def finding_status_label(status: str | None) -> str:
@@ -105,6 +140,9 @@ def finding_status_label(status: str | None) -> str:
 
 
 app.jinja_env.globals["finding_status_label"] = finding_status_label
+app.jinja_env.globals["dast_preset_label"] = dast_preset_label
+app.jinja_env.globals["dast_preset_needs_reselection"] = dast_preset_needs_reselection
+app.jinja_env.globals["effective_dast_scan_preset"] = effective_dast_scan_preset
 # Local development may use an ephemeral key; public deployments must provide one.
 _configured_flask_secret = os.environ.get("FLASK_SECRET_KEY")
 validate_production_secret(_configured_flask_secret)
@@ -116,7 +154,6 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=_secure_transport_enabled,
 )
-VIETNAM_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DAST_READINESS_TTL_SECONDS = 10 * 60
 
 
@@ -133,30 +170,10 @@ AI_HOURLY_REQUEST_LIMIT = _bounded_positive_env_int("SENTRIAI_AI_HOURLY_LIMIT", 
 app.config["MAX_CONTENT_LENGTH"] = _bounded_positive_env_int(
     "SENTRIAI_MAX_REQUEST_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024,
 )
-_AI_QUOTA_LOCK = threading.Lock()
 
 
 def _reserve_gemini_request(session, project_id: int, user_id: int, action: str) -> bool:
-    """Reserve one real Gemini call within the project/user hourly allowance.
-
-    The reservation is committed before calling the provider.  A failed
-    provider request is intentionally still counted: it may already have
-    reached the provider, and this prevents retry loops from bypassing the
-    free-tier limit.  Cached or deterministic local answers never call this
-    helper and therefore do not consume quota.
-    """
-    # Thread lock protects local quota reservations.
-    with _AI_QUOTA_LOCK:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
-        request_count = (session.query(AIUsageEvent)
-                         .filter(AIUsageEvent.project_id == project_id,
-                                 AIUsageEvent.user_id == user_id,
-                                 AIUsageEvent.created_at >= cutoff).count())
-        if request_count >= AI_HOURLY_REQUEST_LIMIT:
-            return False
-        session.add(AIUsageEvent(project_id=project_id, user_id=user_id, action=action))
-        session.commit()
-        return True
+    return reserve_gemini_request(session, project_id, user_id, action, hourly_limit=AI_HOURLY_REQUEST_LIMIT)
 
 
 def _gemini_quota_message() -> str:
@@ -167,17 +184,21 @@ def _gemini_quota_message() -> str:
 def _dast_readiness_signature(project: Project) -> str:
     """Bind an owner-session readiness result to non-secret DAST settings."""
     snapshot = {
+        "readiness_policy": 8, "project_id": project.id,
         "repository_generation": project.repository_generation,
         "enabled": bool(project.dast_enabled), "authorized": bool(project.dast_authorized),
         "target": project.dast_target_url or "", "extra": project.dast_extra_origin or "",
-        "profile": project.dast_profile or "", "preset": project.dast_scan_preset or "",
+        "profile": project.dast_profile or "", "preset": effective_dast_scan_preset(project.dast_scan_preset),
         "target_type": project.dast_target_type or "", "discovery": project.dast_web_discovery or "",
-        "openapi": project.dast_api_definition_url or "", "auth_enabled": bool(project.dast_auth_enabled),
+        "auth_enabled": bool(project.dast_auth_enabled),
         "auth_mode": project.dast_auth_mode or "", "login": project.dast_auth_login_url or "",
         "verify": project.dast_auth_verify_url or "", "username_field": project.dast_auth_username_field or "",
         "password_field": project.dast_auth_password_field or "", "csrf_field": project.dast_auth_csrf_field or "",
         "extra_fields": project.dast_auth_extra_fields or "", "token_path": project.dast_auth_token_path or "",
         "header_name": project.dast_auth_header_name or "", "header_prefix": project.dast_auth_header_prefix or "",
+        "credentials_revision": hashlib.sha256(
+            json.dumps([project.dast_auth_username_enc or "", project.dast_auth_password_enc or ""]).encode("utf-8")
+        ).hexdigest() if project.dast_auth_enabled else "",
     }
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -188,6 +209,10 @@ def _dast_readiness_session_key(project_id: int) -> str:
 
 def _current_dast_readiness(project: Project) -> dict | None:
     """Return a fresh readiness result for this browser session only."""
+    if baseline_auth_blocked(project.dast_profile, project.dast_auth_enabled):
+        return None
+    if dast_preset_needs_reselection(project.dast_scan_preset):
+        return None
     stored = flask_session.get(_dast_readiness_session_key(project.id))
     if not isinstance(stored, dict) or stored.get("signature") != _dast_readiness_signature(project):
         return None
@@ -195,7 +220,7 @@ def _current_dast_readiness(project: Project) -> dict | None:
         age = time.time() - float(stored.get("checked_at_epoch", 0))
     except (TypeError, ValueError):
         return None
-    if age < 0 or age > DAST_READINESS_TTL_SECONDS:
+    if not 0 <= age < DAST_READINESS_TTL_SECONDS:
         return None
     result = stored.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("items"), list):
@@ -206,6 +231,8 @@ def _current_dast_readiness(project: Project) -> dict | None:
 
 def _dast_auth_for_readiness(project: Project) -> tuple[dict | None, str | None]:
     """Build the in-memory auth configuration without exposing its secrets."""
+    if baseline_auth_blocked(project.dast_profile, project.dast_auth_enabled):
+        return None, BASELINE_RESAVE
     if not project.dast_auth_enabled:
         return None, None
     try:
@@ -252,70 +279,36 @@ def _rebuild_project_endpoint_inventory(session, project: Project, excluded_run_
     )
 
 
-def csrf_token():
-    """Session-bound token used by every browser POST except signed webhooks."""
-    token = flask_session.get("_csrf_token")
-    if not token:
-        token = secrets.token_urlsafe(32)
-        flask_session["_csrf_token"] = token
-    return token
-
-
-@app.before_request
-def verify_csrf_token():
-    if request.method != "POST" or request.endpoint == "github_webhook":
-        return
-    supplied = request.form.get("_csrf_token") or request.headers.get("X-CSRF-Token")
-    expected = flask_session.get("_csrf_token")
-    if not expected or not supplied or not hmac.compare_digest(expected, supplied):
-        abort(400, description="CSRF token không hợp lệ hoặc đã hết phiên. Hãy tải lại trang và thử lại.")
-
-
-@app.after_request
-def inject_csrf_fields(response):
-    """Add a hidden CSRF field to every rendered HTML form without duplicating it in templates.
-
-    JavaScript must be enabled for POST forms. If it is disabled, the server
-    deliberately rejects state-changing requests rather than weakening CSRF.
-    """
-    if response.mimetype != "text/html" or response.direct_passthrough:
-        return response
-    body = response.get_data(as_text=True)
-    if "</body>" not in body:
-        return response
-    token = csrf_token()
-    script = (
-        "<script>(function(){const t='" + token + "';"
-        "document.querySelectorAll('form[method=post],form[method=POST]').forEach(function(f){"
-        "if(!f.querySelector('input[name=_csrf_token]')){const i=document.createElement('input');"
-        "i.type='hidden';i.name='_csrf_token';i.value=t;f.appendChild(i);}});})();</script>"
-    )
-    response.set_data(body.replace("</body>", script + "</body>"))
-    return response
+app.jinja_env.globals["csp_nonce"] = csp_nonce
+app.before_request(verify_csrf_token)
+app.after_request(inject_csrf_fields)
 
 
 @app.after_request
 def apply_security_response_headers(response):
-    """Set browser hardening headers without exposing any application secret."""
-    for name, value in security_response_headers(https_enabled=_secure_transport_enabled).items():
-        response.headers.setdefault(name, value)
-    if current_user.is_authenticated and request.endpoint != "static":
-        response.headers.setdefault("Cache-Control", "no-store")
-    return response
+    return _apply_security_response_headers(response, https_enabled=_secure_transport_enabled)
 
 
-@app.errorhandler(413)
-def request_too_large(_error):
-    return "Yêu cầu vượt quá kích thước cho phép.", 413, {"Content-Type": "text/plain; charset=utf-8"}
+app.register_error_handler(413, request_too_large)
 
 
-def rate_limit_or_abort(scope: str, identifier: str, limit: int, seconds: int) -> bool:
+def _rate_limit_key(scope: str, identifier: str) -> str:
+    return f"{scope}:{client_address(request)}:{identifier or '-'}"
+
+
+def rate_limit_or_abort(scope: str, identifier: str, limit: int, seconds: int, *, consume: bool = True) -> bool:
     """Return False with a generic flash message, avoiding account enumeration."""
-    key = f"{scope}:{client_address(request)}:{identifier or '-'}"
-    if rate_limiter.allowed(key, limit, seconds):
+    key = _rate_limit_key(scope, identifier)
+    permitted = (rate_limiter.allowed(key, limit, seconds) if consume
+                 else rate_limiter.available(key, limit, seconds))
+    if permitted:
         return True
     flash("Bạn đã thử quá nhiều lần. Vui lòng chờ ít phút rồi thử lại.", "error")
     return False
+
+
+def clear_rate_limit(scope: str, identifier: str) -> None:
+    rate_limiter.clear(_rate_limit_key(scope, identifier))
 
 
 def _reject_transient_dast_auth_url(value: str, label: str) -> None:
@@ -339,43 +332,37 @@ def _reject_transient_dast_auth_url(value: str, label: str) -> None:
         )
 
 
-@app.template_filter("vn_time")
-def format_vietnam_time(value, format_string="%d/%m/%Y %H:%M"):
-    """SQLite drops timezone metadata, so stored timestamps are treated as UTC."""
-    if value is None:
-        return "-"
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(VIETNAM_TZ).strftime(format_string)
+app.add_template_filter(auth_context_label, "dast_auth_label")
 
 
-@app.template_filter("scan_duration")
-def format_scan_duration(scan_run):
-    """Render elapsed wall time for one persisted scan without exposing logs."""
-    if not scan_run or not scan_run.started_at or not scan_run.finished_at:
-        return "Đang chờ" if scan_run and scan_run.status == "queued" else "-"
-    started_at, finished_at = scan_run.started_at, scan_run.finished_at
-    if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
-    if finished_at.tzinfo is None:
-        finished_at = finished_at.replace(tzinfo=timezone.utc)
-    total_seconds = max(0, int((finished_at - started_at).total_seconds()))
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours} giờ {minutes:02d} phút"
-    if minutes:
-        return f"{minutes} phút {seconds:02d} giây"
-    return f"{seconds} giây"
+app.add_template_filter(format_vietnam_time, "vn_time")
+app.add_template_filter(format_scan_duration, "scan_duration")
+
 
 engine = create_engine(os.environ.get("SECPIPE_DATABASE_URL", "sqlite:///app.db"))
+if environment_is_production():
+    limiter_path = os.environ.get("SENTRIAI_RATE_LIMIT_DB")
+    if not limiter_path:
+        if engine.dialect.name != "sqlite" or not engine.url.database or engine.url.database == ":memory:":
+            raise RuntimeError("SENTRIAI_RATE_LIMIT_DB is required for production without a file-based SQLite database.")
+        limiter_path = engine.url.database + ".rate-limits.sqlite3"
+    rate_limiter = SQLiteRateLimiter(limiter_path)
+
+
+@event.listens_for(engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
+    """Keep SQLite relationships enforced on every pooled connection."""
+    if engine.dialect.name == "sqlite":
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+
 Base.metadata.create_all(engine)
 migrate_schema(engine)
 SessionLocal = scoped_session(sessionmaker(bind=engine))
 
 
 def mark_interrupted_scan_jobs():
-    """Recover only genuinely stale local-thread jobs.
+    """Recover local-thread jobs left behind by a process restart.
 
     Celery workers import this module too; marking every queued job failed at
     import time would race with a real worker in production.
@@ -383,14 +370,17 @@ def mark_interrupted_scan_jobs():
     if os.environ.get("SCAN_WORKER_MODE", "thread").lower() == "celery":
         return
     session = SessionLocal()
-    stale_after = max(5, int(os.environ.get("SCAN_STALE_AFTER_MINUTES", "60")))
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=stale_after)
-    stale_runs = (session.query(ScanRun).filter(ScanRun.status.in_(["queued", "running", "stopping", "cancelling"]),
-                                                ScanRun.created_at < cutoff).all())
+    stale_runs = (session.query(ScanRun).filter(
+        ScanRun.status.in_(["queued", "running", "stopping", "cancelling"])
+    ).all())
     for run in stale_runs:
         run.status = "failed"
         run.finished_at = datetime.now(timezone.utc)
+        run.task_end_reason = "interrupted"
         run.error_message = "Scan bị dừng vì ứng dụng SentriAI đã được khởi động lại."
+        session.query(ScanToolRun).filter_by(scan_run_id=run.id, status="running").update(
+            {ScanToolRun.status: "failed", ScanToolRun.finished_at: run.finished_at},
+            synchronize_session=False)
     if stale_runs:
         session.commit()
     SessionLocal.remove()
@@ -433,23 +423,22 @@ def inject_current_role():
     không được dùng. Đây chỉ là UX phụ, không thay thế kiểm tra ở backend."""
     if current_user.is_authenticated:
         session = SessionLocal()
-        projects = (session.query(Project).join(TeamMember, TeamMember.team_id == Project.team_id)
+        projects = (session.query(Project.id, Project.name).join(TeamMember, TeamMember.team_id == Project.team_id)
                     .filter(TeamMember.user_id == current_user.id)
                     .order_by(Project.name).all())
         project_id = request.view_args["project_id"] if request.view_args and "project_id" in request.view_args else None
         role = get_user_role(session, current_user.id, project_id) if project_id else None
         latest_scan_detail_run = None
         if project_id:
-            latest_scan_detail_run = (session.query(ScanRun)
+            latest_scan_detail_run = (session.query(ScanRun.id)
                                       .filter(ScanRun.project_id == project_id,
                                               ScanRun.status.in_(["completed", "partial", "stopped"]))
                                       .order_by(ScanRun.created_at.desc()).first())
-        project_ids = [project.id for project in projects]
-        unread_notifications = (session.query(Notification).filter(
-            Notification.user_id == current_user.id,
-            Notification.is_read == 0,
-            Notification.project_id.in_(project_ids or [-1]),
-        ).count())
+        unread_notifications = 0
+        if role is not None:
+            unread_notifications = session.query(Notification).filter_by(
+                project_id=project_id, user_id=current_user.id, is_read=0,
+            ).count()
         return {"current_role": role, "available_projects": projects, "csrf_token": csrf_token,
                 "unread_notification_count": unread_notifications,
                 "latest_scan_detail_run": latest_scan_detail_run}
@@ -462,234 +451,26 @@ def remove_session(exception=None):
     SessionLocal.remove()
 
 
-# Demo seed
-def seed_demo_data(session):
-    # Seed only when the demo environment is enabled.
-    if os.environ.get("SECPIPE_SEED_DEMO", "").lower() not in {"1", "true", "yes"}:
-        return
-    if session.query(Project).count() > 0:
-        return  # đã có dữ liệu rồi, không seed lại
-
-    user = User(name="DDung", email="ddung@student.edu.vn",
-                password_hash=hash_password("demo1234"), is_email_verified=1)
-    viewer_user = User(name="GVHD", email="gvhd@school.edu.vn",
-                        password_hash=hash_password("demo1234"), is_email_verified=1)
-    team = Team(name="Khóa luận TLCN")
-    session.add_all([user, viewer_user, team])
-    session.commit()
-
-    session.add(TeamMember(team_id=team.id, user_id=user.id, role="owner"))
-    session.add(TeamMember(team_id=team.id, user_id=viewer_user.id, role="viewer"))
-    session.commit()
-
-    print("=" * 60)
-    # ASCII-only so a legacy Windows cp1252 terminal cannot crash seeding.
-    print("DEMO ACCOUNTS (login at /login):")
-    print("  Owner : ddung@student.edu.vn / demo1234")
-    print("  Viewer: gvhd@school.edu.vn / demo1234") 
-    print("=" * 60)
-
-    project = Project(
-        team_id=team.id, name="ecommerce-api",
-        repo_url="https://github.com/pnhu78110-sudo/vuln-test-repo",
-        webhook_secret=secrets.token_hex(20),
-    )
-    session.add(project)
-    session.commit()
-
-    now = datetime.now(timezone.utc)
-
-    # Demo scan history.
-    run1 = ScanRun(project_id=project.id, commit_hash="1cd88af", trigger="push", status="completed",
-                    created_at=now - timedelta(days=6), finished_at=now - timedelta(days=6))
-    session.add(run1)
-    session.commit()
-    session.add_all([
-        Finding(scan_run_id=run1.id, tool="bandit", severity="high", status="new",
-                title="Hardcoded database credential", file_path="config/db.py",
-                line_number=14, rule_id="B105", fingerprint="fp-secret"),
-        Finding(scan_run_id=run1.id, tool="semgrep", severity="medium", status="new",
-                title="Flask debug=True trong production", file_path="app.py",
-                line_number=9, rule_id="flask.debug-true", fingerprint="fp-debug"),
-    ])
-    session.commit()
-
-    run2 = ScanRun(project_id=project.id, commit_hash="e71bb02", trigger="manual", status="completed",
-                    created_at=now - timedelta(days=2), finished_at=now - timedelta(days=2))
-    session.add(run2)
-    session.commit()
-    session.add_all([
-        Finding(scan_run_id=run2.id, tool="bandit", severity="high", status="new",
-                title="Hardcoded database credential", file_path="config/db.py",
-                line_number=14, rule_id="B105", fingerprint="fp-secret"),
-        Finding(scan_run_id=run2.id, tool="zap", severity="high", status="new",
-                title="Path traversal khi tải file đính kèm", file_path="routes/upload.py",
-                line_number=41, rule_id="cwe-22", fingerprint="fp-traversal"),
-    ])
-    session.commit()
-
-    run3 = ScanRun(project_id=project.id, commit_hash="a3f9c1e", trigger="push", status="completed",
-                    created_at=now - timedelta(minutes=12), finished_at=now - timedelta(minutes=12))
-    session.add(run3)
-    session.commit()
-    session.add_all([
-        Finding(scan_run_id=run3.id, tool="semgrep", severity="critical", status="new",
-                title="SQL Injection qua tham số truy vấn", file_path="routes/orders.py",
-                line_number=88, rule_id="python.flask.security.injection.sql",
-                fingerprint="fp-sqli",
-                code_snippet=(
-                    "86  query = \"SELECT * FROM orders WHERE id = \"\n"
-                    "87  order_id = request.args.get('order_id')\n"
-                    "88  query = query + order_id\n"
-                    "89  cursor.execute(query)"
-                ),
-                ai_explanation=(
-                    "Tham số order_id được nối trực tiếp vào câu lệnh SQL bằng "
-                    "cộng chuỗi, cho phép chèn SQL tùy ý qua URL. Nên dùng "
-                    "parameterized query thay vì string concatenation:\n\n"
-                    "query = \"SELECT * FROM orders WHERE id = %s\"\n"
-                    "cursor.execute(query, (order_id,))"
-                )),
-        Finding(scan_run_id=run3.id, tool="osv-scanner", severity="high", status="new",
-                title="requests==2.19.1 dính CVE-2018-18074", file_path="requirements.txt",
-                line_number=4, rule_id="CVE-2018-18074", fingerprint="fp-cve-requests",
-                code_snippet=(
-                    "2  flask==2.3.0\n"
-                    "3  sqlalchemy==2.0.0\n"
-                    "4  requests==2.19.1\n"
-                    "5  jinja2==3.1.0"
-                ),
-                ai_explanation=(
-                    "Phiên bản requests==2.19.1 dính lỗ hổng lộ HTTP Authorization "
-                    "header khi bị redirect từ https sang http cùng hostname. "
-                    "Nâng cấp lên requests>=2.20.0 để vá lỗi này:\n\n"
-                    "requests==2.31.0"
-                )),
-    ])
-    session.commit()
-
-    # Run 3 omits two fingerprints for diff examples.
-
-
-register_auth_routes(app, SessionLocal, rate_limit_or_abort, seed_demo_data)
+register_auth_routes(app, SessionLocal, rate_limit_or_abort, clear_rate_limit, seed_demo_data)
 
 
 # Helpers
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4, "informational": 5}
 
 
-def evidence_backed_findings(findings):
-    """Return only findings whose saved severity recomputes from scanner JSON.
-
-    Historic/sample records without raw scanner output remain inspectable by a
-    direct link, but never contribute to dashboard, report, export or AI
-    summary numbers. This prevents a template from presenting a hand-written
-    row as if a scanner had returned it.
-    """
-    return [finding for finding in findings
-            if scanner_evidence_state(finding)["severity_consistent"]]
-
-
-def _finding_summary_key(finding: Finding) -> tuple:
-    """Return the identity used only for project-level risk totals.
-
-    Baseline and Active runs remain separate evidence streams in their cards
-    and history. If ZAP gives both streams the same stable fingerprint, though,
-    presenting it twice in a single "all scans" total is double counting one
-    risk. Code findings are already sourced from exactly one latest Code Scan
-    and therefore retain their individual row identity.
-    """
-    run = getattr(finding, "scan_run", None)
-    if getattr(run, "scan_scope", None) == "dast":
-        instance = {}
-        if finding.tool == "zap":
-            try:
-                raw = json.loads(finding.raw_output or "{}")
-                instance = raw.get("instance", {}) if isinstance(raw, dict) else {}
-            except (TypeError, ValueError):
-                instance = {}
-            semantic_key = zap_semantic_alert_key(
-                finding.title, finding.file_path, finding.rule_id, instance,
-            )
-            if semantic_key is not None:
-                # Collapse only summary counters; keep raw evidence visible.
-                return ("dast-semantic", *semantic_key)
-        if finding.fingerprint:
-            return ("dast", finding.tool, finding.fingerprint)
-    return ("row", finding.id)
-
-
-def _finding_summary_groups(findings) -> list[list[Finding]]:
-    """Group cross-profile DAST duplicates without mutating their evidence."""
-    groups = {}
-    for finding in findings:
-        groups.setdefault(_finding_summary_key(finding), []).append(finding)
-    return list(groups.values())
-
-
-def _summary_representatives(findings) -> list[Finding]:
-    """Pick one newest row for each cross-profile DAST risk group.
-
-    This is for aggregate counters and exports only. Individual Baseline and
-    Active records remain available in scan history and the findings view.
-    """
-    return [max(group, key=lambda finding: finding.id or 0)
-            for group in _finding_summary_groups(findings)]
-
-
-def _is_empty_stopped_result(run: ScanRun) -> bool:
-    """A stopped scan with no verified output cannot replace a usable result."""
-    return run.status == "stopped" and not evidence_backed_findings(run.findings)
-
-
 def assign_project_scan_numbers(session, project_id: int) -> dict[int, int]:
-    """Attach stable, project-local presentation numbers to loaded ScanRun objects.
-
-    Database IDs are intentionally global and must not be reset: other tables
-    reference them and a reset risks linking a finding to the wrong scan.  The
-    display order below is only the label shown to people. It starts at 1 for
-    every project, remains meaningful whether the run is Code Scan or DAST,
-    and does not rewrite other labels when an old run is deleted.
-    """
-    ordered_runs = (session.query(ScanRun)
-                    .filter(ScanRun.project_id == project_id)
-                    .order_by(ScanRun.created_at.asc(), ScanRun.id.asc()).all())
-    numbers, used = {}, set()
-    for run in ordered_runs:
-        number = int(run.display_order or 0)
-        if number <= 0 or number in used:
-            number = 1
-            while number in used:
-                number += 1
-        numbers[run.id] = number
-        used.add(number)
-    # Keep project-local labels stable during this request.
-    session.info[("project_scan_numbers", project_id)] = numbers
-    for run in ordered_runs:
-        run._display_number = numbers[run.id]
-        run._display_number_by_id = numbers
-    return numbers
+    return ScanRun.project_display_numbers(session, project_id, refresh=True)
 
 
 def _next_project_scan_display_order(session, project_id: int) -> int:
-    """Find the first free visible label; internal IDs are never reused."""
-    used = {
-        int(number) for (number,) in session.query(ScanRun.display_order).filter(
-            ScanRun.project_id == project_id,
-            ScanRun.display_order.isnot(None),
-        ).all() if int(number or 0) > 0
-    }
-    number = 1
-    while number in used:
-        number += 1
-    return number
+    return len(assign_project_scan_numbers(session, project_id)) + 1
 
 
 def get_latest_run(session, project_id):
     return (
         session.query(ScanRun)
         .filter_by(project_id=project_id)
-        .order_by(ScanRun.created_at.desc())
+        .order_by(ScanRun.created_at.desc(), ScanRun.id.desc())
         .first()
     )
 
@@ -698,6 +479,7 @@ report_service = ReportService(
     assign_project_scan_numbers=assign_project_scan_numbers,
     evidence_backed_findings=evidence_backed_findings,
     summary_representatives=_summary_representatives,
+    finding_summary_groups=_finding_summary_groups,
     is_empty_stopped_result=_is_empty_stopped_result,
     severity_order=SEVERITY_ORDER,
     format_vietnam_time=format_vietnam_time,
@@ -714,41 +496,6 @@ def write_audit_log(session, action: str, *, team_id: int | None = None,
 
 
 register_team_routes(app, SessionLocal, write_audit_log)
-
-
-def _sla_hours_for(project, severity: str) -> int | None:
-    """Return the configured remediation target for a severity."""
-    return {
-        "critical": project.sla_critical_hours,
-        "high": project.sla_high_hours,
-        "medium": project.sla_medium_hours,
-    }.get(severity)
-
-
-def _is_sla_overdue(finding: Finding, now=None) -> bool:
-    if not finding.due_at or finding.status in {"fixed", "ignored"}:
-        return False
-    now = now or datetime.now(timezone.utc)
-    due = finding.due_at.replace(tzinfo=timezone.utc) if finding.due_at.tzinfo is None else finding.due_at
-    return due < now
-
-
-def _ensure_sla_deadlines(session, project: Project, findings) -> None:
-    """Backfill an SLA due date for historical findings before evaluating risk."""
-    changed = False
-    for finding in findings:
-        if finding.due_at:
-            continue
-        hours = _sla_hours_for(project, finding.severity)
-        if not hours:
-            continue
-        created = finding.created_at or datetime.now(timezone.utc)
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-        finding.due_at = created + timedelta(hours=hours)
-        changed = True
-    if changed:
-        session.commit()
 
 
 def _restore_auto_closed_findings(session, project_id: int) -> None:
@@ -798,7 +545,7 @@ register_overview_routes(
     app, SessionLocal, project_access_required, _current_dast_readiness,
     _restore_auto_closed_findings, assign_project_scan_numbers, get_latest_run,
     _is_empty_stopped_result, evidence_backed_findings, _summary_representatives,
-    _finding_summary_groups, _ensure_sla_deadlines, _is_sla_overdue, SEVERITY_ORDER,
+    _finding_summary_groups, SEVERITY_ORDER,
 )
 
 
@@ -852,6 +599,8 @@ def _dast_origin_aggregation(finding: Finding) -> dict | None:
             "Cùng cấu hình HTTP/header được ZAP ghi nhận trên nhiều URL của một origin; "
             "SentriAI gộp thành một finding để tránh đếm lặp."
             if aggregation.get("kind") == "origin_configuration" else
+            "ZAP ghi nhận cùng chữ ký nội dung lỗi ứng dụng trên nhiều URL của một origin."
+            if str(finding.rule_id) == "90022" else
             "Cùng dấu hiệu ZAP có thể khắc phục chung được ghi nhận trên nhiều URL; "
             "SentriAI gộp thành một finding để tránh đếm lặp."
         ),
@@ -880,12 +629,13 @@ def _ai_remediation_view(finding, version=None, fallback_response: str = "") -> 
         "version": version,
         "evidence": evidence,
         "citation_check": validate_evidence_citations(response, evidence),
+        "warnings": remediation_warnings(response),
     }
 
 
-def build_project_report_data(session, project_id, scan_scope: str = "code",
-                              scan_run_id: int | None = None):
-    return report_service.build_data(session, project_id, scan_scope, scan_run_id)
+def build_project_report_data(session, project_id, scan_scope: str = "all",
+                              scan_run_id: int | None = None, *, preview=False):
+    return report_service.build_data(session, project_id, scan_scope, scan_run_id, preview=preview)
 
 
 def _report_source_descriptions(data: dict) -> list[str]:
@@ -900,13 +650,51 @@ def project_report_pdf(project, data):
     return report_service.pdf(project, data)
 
 
+def project_report_docx(project, data):
+    return report_service.docx(project, data)
+
+
 register_report_routes(
     app, SessionLocal, project_access_required,
-    build_project_report_data, project_report_markdown, project_report_pdf,
+    build_project_report_data, project_report_markdown, project_report_pdf, project_report_docx,
 )
 
 
-def _generate_finding_remediation_response(project_id: int, finding_id: int, mode: str):
+@app.route("/project/<int:project_id>/findings/<int:finding_id>/ai-review/<int:version_id>", methods=["POST"])
+@login_required
+@project_access_required
+@editor_required
+def save_ai_review(project_id, finding_id, version_id):
+    from models import AIResponseReview
+    from services.ai_preview_store import ai_policy_lock
+    from services.ai_reviews import parse_review
+    from sqlalchemy.exc import SQLAlchemyError
+
+    scores, comment = parse_review(request.form)
+    with ai_policy_lock:
+        db = SessionLocal()
+        version = db.get(AIExplanationVersion, version_id)
+        if (not version or version.finding_id != finding_id or version.mode not in {"quick", "detail"}
+                or not version.response.strip() or version.finding.scan_run.project_id != project_id):
+            abort(404)
+        review = db.get(AIResponseReview, (version_id, current_user.id))
+        if review is None:
+            review = AIResponseReview(version_id=version_id, user_id=current_user.id)
+            db.add(review)
+        review.scores, review.comment = scores, comment
+        write_audit_log(db, "ai_review_saved", project_id=project_id,
+                        details=f"finding={finding_id} version={version_id}")
+        try:
+            db.commit()
+            flash("Đã lưu đánh giá phản hồi AI.", "success")
+        except SQLAlchemyError:
+            db.rollback()
+            flash("Không lưu được đánh giá. Hãy tải lại trang.", "error")
+    return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id,
+                            _anchor=f"review-{version_id}"))
+
+
+def _generate_finding_remediation_response(project_id: int, finding_id: int, mode: str, preview=None):
     """Generate and persist one evidence-gated remediation mode."""
     session = SessionLocal()
     finding = session.get(Finding, finding_id)
@@ -914,18 +702,25 @@ def _generate_finding_remediation_response(project_id: int, finding_id: int, mod
         abort(404)
     if mode not in {"quick", "detail"}:
         abort(400)
+    if is_scanner_diagnostic(finding):
+        flash("Đây là cảnh báo về công cụ quét, không phải finding của website.", "error")
+        return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
     if not scanner_evidence_state(finding)["severity_consistent"]:
         flash("Finding này thiếu raw output scanner hoặc mức độ không khớp dữ liệu gốc; không dùng làm dữ liệu cho AI. Hãy quét lại để tạo evidence xác thực.", "error")
         return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
     try:
-        prepared = remediation_request_bundle(finding, mode)
+        if (not preview or preview.get("evidence_hash") != finding_snapshot_hash(finding)):
+            abort(400, description="Bằng chứng đã thay đổi; hãy xem trước lại.")
+        from services.ai_reviews import check_review
+        check_review(session, finding, current_user.id, preview)
+        prepared = (preview["prompt"], preview["evidence"], preview["input_hash"])
         _prompt, evidence_pack, input_hash = prepared
         model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         prompt_version = remediation_prompt_version(mode)
         project = session.get(Project, project_id)
         # Reuse only evidence-matched, citation-checked responses.
         cached = None
-        if project:
+        if project and not preview.get("review"):
             cached = (session.query(AIExplanationVersion)
                       .join(Finding, AIExplanationVersion.finding_id == Finding.id)
                       .join(ScanRun, Finding.scan_run_id == ScanRun.id)
@@ -942,7 +737,7 @@ def _generate_finding_remediation_response(project_id: int, finding_id: int, mod
         reused_cache = False
         if cached:
             candidate_check = validate_evidence_citations(cached.response, evidence_pack)
-            if candidate_check["verified"]:
+            if candidate_check["verified"] and not remediation_warnings(cached.response):
                 answer, citation_check, reused_cache = cached.response, candidate_check, True
             else:
                 cached = None
@@ -951,20 +746,35 @@ def _generate_finding_remediation_response(project_id: int, finding_id: int, mod
             if not _reserve_gemini_request(session, project_id, current_user.id, quota_action):
                 flash(_gemini_quota_message(), "error")
                 return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
+            session.expire_all()
+            project = session.get(Project, project_id)
+            if (not project or get_user_role(session, current_user.id, project_id) not in {"owner", "member"}
+                    or project_policy(project) != preview["policy"] or project_policy(project)["mode"] == "off"):
+                abort(403, description="Quyền truy cập hoặc chính sách AI đã thay đổi.")
+            check_review(session, finding, current_user.id, preview)
             answer, evidence_pack, citation_check = generate_grounded_remediation(
                 finding, mode, prepared=prepared,
             )
+        answer = filter_detailed_text(answer, mask_literals=False)
         # Keep detailed and quick answers in separate versions.
         if mode == "detail":
             finding.ai_explanation = answer
+        stored_evidence = evidence_pack
+        if preview['policy']['mode'] == 'detailed':
+            stored_evidence = {'version': evidence_pack['version'], 'sources': [
+                dict(source, content=(source['content'] if source['id'] == 'E1' else '[Đã gửi; nội dung không được lưu lại]'))
+                for source in evidence_pack['sources']]}
         session.add(AIExplanationVersion(
             finding_id=finding.id, requested_by_user_id=current_user.id,
             model_name=model_name, prompt_version=prompt_version, input_hash=input_hash,
             mode=mode, response=answer,
-            evidence_snapshot=json.dumps(evidence_pack, ensure_ascii=False),
+            evidence_snapshot=json.dumps(stored_evidence, ensure_ascii=False),
             citation_checked=1, citation_verified=1 if citation_check["verified"] else 0,
             citation_ids=",".join(citation_check["cited_ids"]),
         ))
+        if preview.get("review"):
+            write_audit_log(session, "ai_review_regenerated", project_id=project_id,
+                            details=f"finding={finding_id} source_version={preview['review']['version_id']}")
         session.commit()
         action = "khắc phục nhanh" if mode == "quick" else "khắc phục chi tiết"
         if reused_cache:
@@ -974,142 +784,6 @@ def _generate_finding_remediation_response(project_id: int, finding_id: int, mod
     except AIServiceError as error:
         flash(str(error), "error")
     return redirect(url_for("finding_detail", project_id=project_id, finding_id=finding_id))
-
-
-def _ai_dast_context(session, project: Project) -> str:
-    """Return bounded, non-secret DAST context for the project assistant.
-
-    This makes the assistant useful for configuration without turning it into a
-    source of invented URLs or leaking the saved test-account credentials.
-    """
-    route_catalog, architecture, runtime_readiness = {}, {}, {}
-    code_run = (session.query(ScanRun)
-                .filter(ScanRun.project_id == project.id,
-                        ScanRun.repository_generation == project.repository_generation,
-                        ScanRun.scan_scope == "code",
-                        ScanRun.status.in_(["completed", "partial", "stopped"]))
-                .order_by(ScanRun.created_at.desc()).first())
-    if code_run and code_run.code_coverage_json:
-        try:
-            coverage = json.loads(code_run.code_coverage_json)
-            route_catalog = coverage.get("routes", {})
-            architecture = coverage.get("architecture", {})
-            runtime_readiness = coverage.get("runtime_readiness", {})
-        except (TypeError, ValueError, AttributeError):
-            route_catalog = {}
-    suggestions = suggest_auth_urls(project.dast_target_url, route_catalog)
-    lines = [
-        "Đây là metadata DAST của project, không phải bằng chứng quét hoàn tất.",
-        f"DAST đang {'bật' if project.dast_enabled else 'tắt'}; profile={project.dast_profile or 'chưa chọn'}; "
-        f"preset={project.dast_scan_preset or 'chưa chọn'}.",
-        (f"Đăng nhập được cấu hình: mode={project.dast_auth_mode or 'form'}; "
-         f"đã bật={'có' if project.dast_auth_enabled else 'không'}. "
-         "Không cung cấp hoặc suy luận credential/token."),
-    ]
-    # Inventory distinguishes source routes from ZAP observations.
-    inventory = endpoint_inventory_summary(session, project.id, project.repository_generation)
-    lines.append(
-        "Endpoint inventory DAST: "
-        f"{inventory['total']} endpoint lưu an toàn; "
-        f"{inventory['observed_by_zap']} đã ZAP quan sát; "
-        f"{inventory['from_code']} từ Code Scan; "
-        f"{inventory['not_observed']} có trong nguồn nhưng chưa quan sát; "
-        f"{inventory['needs_manual_input']} cần request mẫu/thao tác nghiệp vụ."
-    )
-    if route_catalog:
-        lines.append(f"Code Scan #{getattr(code_run, 'display_number', code_run.id)} có "
-                     f"{len(route_catalog.get('items', []))} ứng viên route tĩnh.")
-    if isinstance(architecture, dict) and architecture.get("label"):
-        lines.append("Nhận diện kiến trúc tự động: "
-                     f"{architecture['label']} (độ tin cậy {architecture.get('confidence', 'không rõ')}).")
-        evidence = architecture.get("evidence")
-        if isinstance(evidence, list) and evidence:
-            lines.append("Bằng chứng tĩnh: " + "; ".join(str(item) for item in evidence[:5]) + ".")
-        lines.append("Đây là phân loại từ source/manifest, không phải kết luận về cấu hình triển khai thực tế.")
-    else:
-        lines.append("Chưa có dữ liệu nhận diện kiến trúc; cần một Code Scan mới để phân tích manifest/cấu trúc repo.")
-    if isinstance(runtime_readiness, dict) and runtime_readiness.get("version"):
-        lines.append("Chuẩn bị runtime từ phân tích tĩnh: "
-                     f"{runtime_readiness.get('label', 'không rõ')}. "
-                     "Đây không phải bằng chứng ứng dụng đang chạy.")
-        methods = runtime_readiness.get("methods")
-        if isinstance(methods, list) and methods:
-            rendered = []
-            for method in methods[:4]:
-                if not isinstance(method, dict):
-                    continue
-                label = str(method.get("label") or "runtime")
-                command = str(method.get("command") or "")
-                rendered.append(f"{label}: {command}" if command else label)
-            if rendered:
-                lines.append("Lệnh gợi ý đọc từ manifest: " + "; ".join(rendered) + ".")
-        lines.append("Không tự chạy lệnh, tạo .env, import database hoặc suy luận URL hoạt động; hãy dùng log runtime và preflight DAST để xác minh.")
-    if suggestions["login"]:
-        lines.append("Ứng viên trang login từ mã nguồn: " + ", ".join(
-            item["path"] for item in suggestions["login"]))
-    if suggestions["verify"]:
-        lines.append("Ứng viên URL kiểm tra phiên từ mã nguồn (chưa xác minh): " + ", ".join(
-            item["path"] for item in suggestions["verify"]))
-    if not suggestions["login"] and not suggestions["verify"]:
-        lines.append("Chưa có route login/kiểm tra phiên đủ dữ liệu từ Code Scan; không tự đoán URL.")
-
-    dast_candidates = (session.query(ScanRun)
-                       .filter(ScanRun.project_id == project.id,
-                               ScanRun.repository_generation == project.repository_generation,
-                               ScanRun.scan_scope == "dast",
-                               ScanRun.status.in_(["completed", "partial", "stopped", "failed"]))
-                       .order_by(ScanRun.created_at.desc()).all())
-    dast_run = next((run for run in dast_candidates
-                     if matches_current_dast_target(run, project.dast_target_url)), None)
-    if not dast_run:
-        lines.append("Chưa có lượt DAST hoàn tất/thất bại để tham chiếu.")
-        return "\n".join(lines)
-    lines.append(f"Lượt DAST gần nhất: trạng thái={dast_run.status}; profile={dast_run.scan_profile or 'không rõ'}.")
-    # Redact diagnostics before exposing them to the assistant.
-    if dast_run.status in {"failed", "partial", "stopped"} and dast_run.error_message:
-        diagnostic = _redact_scan_diagnostic(str(dast_run.error_message)).strip()
-        if diagnostic:
-            lines.append("Chẩn đoán an toàn từ lượt này: " + diagnostic[:1200])
-    try:
-        preflight = json.loads(dast_run.dast_preflight_json or "{}")
-    except (TypeError, ValueError):
-        preflight = {}
-    if isinstance(preflight, dict):
-        lines.append(f"Xác minh đăng nhập trước quét: {preflight.get('auth_status', 'không có dữ liệu')}.")
-        checks = preflight.get("checks", {})
-        if isinstance(checks, dict):
-            check_labels = {"target": "target", "login": "login", "auth_check": "URL kiểm tra"}
-            states = []
-            for key, label in check_labels.items():
-                check = checks.get(key)
-                if isinstance(check, dict):
-                    states.append(f"{label}=" + (f"HTTP {check.get('http_status')}" if check.get("reachable")
-                                                   else "không kết nối"))
-            if states:
-                lines.append("Preflight: " + "; ".join(states) + ".")
-    try:
-        discovery = json.loads(dast_run.dast_discovery_json or "{}")
-    except (TypeError, ValueError):
-        discovery = {}
-    requests = discovery.get("requests", {}) if isinstance(discovery, dict) else {}
-    if isinstance(requests, dict) and isinstance(requests.get("total"), int):
-        lines.append(f"Lượt DAST này quan sát {requests['total']} method + đường dẫn trước Active; "
-                     "không đồng nghĩa tất cả đã được Active kiểm thử.")
-    seed = discovery.get("seed_guidance", {}) if isinstance(discovery, dict) else {}
-    if isinstance(seed, dict) and isinstance(seed.get("total"), int):
-        lines.append(
-            "Dẫn đường DAST: dùng "
-            f"{seed.get('from_unobserved_catalogue', 0)} GET từ Code Scan/OpenAPI chưa quan sát và "
-            f"{seed.get('from_observed_inventory', 0)} GET lịch sử; crawler vẫn tự khám phá URL mới."
-        )
-        if isinstance(seed.get("inventory_observed_by_zap_after"), int):
-            lines.append(
-                "Inventory sau lượt: "
-                f"{seed['inventory_observed_by_zap_after']} đã ZAP quan sát, "
-                f"{seed.get('inventory_not_observed_after', 0)} chưa quan sát, "
-                f"{seed.get('inventory_needs_manual_input_after', 0)} cần dữ liệu mẫu/thao tác."
-            )
-    return "\n".join(lines)
 
 
 def _ai_repository_setup_context(project: Project, question: str) -> str:
@@ -1202,12 +876,20 @@ def _manual_fixed_reappearance(session, finding: Finding) -> dict | None:
                           ScanRun.scan_scope == current_run.scan_scope,
                           ScanRun.status == "completed",
                           ScanRun.created_at < current_run.created_at,
-                          Finding.fingerprint == finding.fingerprint,
+                          Finding.tool == finding.tool,
                           Finding.status == "fixed")
                   .order_by(ScanRun.created_at.desc()).all())
     for prior in candidates:
         prior_run = prior.scan_run
+        if current_run.scan_scope == "code":
+            from services.finding_verification import same_code_finding
+            if (not same_code_finding(prior, finding) or
+                    (finding.tool in {"bandit", "semgrep"} and prior.fingerprint != finding.fingerprint)):
+                continue
         if current_run.scan_scope == "dast":
+            from services.finding_verification import _same_dast_auth_context
+            if prior.fingerprint != finding.fingerprint or not _same_dast_auth_context(prior_run, current_run):
+                continue
             if (prior_run.scan_profile != current_run.scan_profile or
                     prior_run.dast_target_snapshot != current_run.dast_target_snapshot or
                     prior_run.dast_target_type != current_run.dast_target_type):
@@ -1217,10 +899,18 @@ def _manual_fixed_reappearance(session, finding: Finding) -> dict | None:
         manual_fix = (session.query(FindingStatusLog)
                       .filter(FindingStatusLog.finding_id == prior.id,
                               FindingStatusLog.new_status == "fixed",
+                              FindingStatusLog.old_status == "pending_verification",
                               FindingStatusLog.changed_by.is_not(None),
+                              FindingStatusLog.verification_run_id.is_not(None),
                               FindingStatusLog.changed_at <= current_run.created_at)
                       .order_by(FindingStatusLog.changed_at.desc()).first())
         if not manual_fix:
+            continue
+        from services.finding_verification import rescan_verification_state
+        checked = rescan_verification_state(session, prior, candidate_run_id=manual_fix.verification_run_id,
+                                            as_of=manual_fix.changed_at)
+        if (not checked["can_verify"] or not checked["run"].created_at
+                or checked["run"].created_at >= current_run.created_at):
             continue
         configuration_changed = current_run.scan_scope == "dast" and any(
             getattr(prior_run, field) != getattr(current_run, field)
@@ -1251,19 +941,31 @@ def _ai_finding_summaries(session, project_id: int) -> str:
     project = session.get(Project, project_id)
     if not project:
         return ""
-    baseline_runs = []
-    for scope in ("code", "dast"):
-        candidates = (session.query(ScanRun).filter(ScanRun.project_id == project_id,
-                                                     ScanRun.repository_generation == project.repository_generation,
-                                                     ScanRun.scan_scope == scope,
-                                                     ScanRun.status.in_(["completed", "partial", "stopped"]))
-                      .order_by(ScanRun.created_at.desc()).all())
-        run = next((candidate for candidate in candidates
-                    if scope != "dast" or matches_current_dast_target(candidate, project.dast_target_url)), None)
-        if run:
-            baseline_runs.append(run)
-    recent_findings = sorted((finding for run in baseline_runs for finding in evidence_backed_findings(run.findings)),
-                             key=lambda item: (SEVERITY_ORDER.get(item.severity, 9), item.created_at), reverse=False)[:12]
+    from dast.saved_evidence_view import unresolved_active_history
+    from dast.dast_auth_context import latest_dast_context_runs
+    from dast.finding_presentation import RISK_SEVERITIES
+    from services.fixed_statistics import confirmed_fix_findings
+
+    runs = (session.query(ScanRun)
+            .filter(ScanRun.project_id == project_id,
+                    ScanRun.repository_generation == project.repository_generation,
+                    ScanRun.status.in_(["completed", "partial", "stopped"]))
+            .order_by(ScanRun.created_at.desc(), ScanRun.id.desc()).all())
+    latest_code = next((run for run in runs if run.scan_scope == "code"
+                        and run.scan_mode == "full" and not _is_empty_stopped_result(run)), None)
+    dast_runs = [run for run in runs if run.scan_scope == "dast"]
+    selected = latest_dast_context_runs(dast_runs, project.dast_target_url, _is_empty_stopped_result)
+    verified_dast_runs = {}
+    confirmed_fix_findings(session, project, _finding_summary_groups, scope="dast", verified_dast_runs=verified_dast_runs)
+    observed = [item for run in selected for item in evidence_backed_findings(run.findings)]
+    observed.extend(unresolved_active_history(
+        dast_runs, selected, project.dast_target_url, evidence_backed_findings, _finding_summary_groups,
+        verified_dast_runs=verified_dast_runs,
+    ))
+    if latest_code:
+        observed.extend(evidence_backed_findings(latest_code.findings))
+    recent_findings = sorted(_summary_representatives(item for item in observed if item.severity in RISK_SEVERITIES),
+                             key=lambda item: (SEVERITY_ORDER.get(item.severity, 9), item.created_at))[:12]
     lines = []
     for item in recent_findings:
         reappearance = _manual_fixed_reappearance(session, item)
@@ -1296,49 +998,53 @@ def _ai_scan_summary_context(session, project: Project) -> str:
     if not runs:
         return "Chưa có lượt Code Scan hoặc DAST có kết quả cho repository hiện tại."
     assign_project_scan_numbers(session, project.id)
-    latest_code = next((run for run in runs if run.scan_scope == "code"), None)
+    from dast.saved_evidence_view import is_discovery_only_active
+
+    latest_code = next((run for run in runs if run.scan_scope == "code" and run.scan_mode == "full"), None)
     latest_dast_by_profile = {}
     for run in runs:
         if run.scan_scope == "dast" and matches_current_dast_target(run, project.dast_target_url):
-            latest_dast_by_profile.setdefault(run.scan_profile or "legacy", run)
+            stream = "discovery_only" if is_discovery_only_active(run) else run.scan_profile or "legacy"
+            latest_dast_by_profile.setdefault(stream, run)
 
     def render_stream(label: str, run: ScanRun) -> str:
         all_findings = list(run.findings)
         verified = evidence_backed_findings(all_findings)
         counts = {severity: 0 for severity in SEVERITY_ORDER}
-        for finding in verified:
+        representatives = _summary_representatives(verified) if run.scan_scope == "dast" else verified
+        for finding in representatives:
             if finding.severity in counts:
                 counts[finding.severity] += 1
         severity_text = ", ".join(
             f"{severity}={count}" for severity, count in counts.items() if count
         ) or "không có finding evidence-backed"
-        unverified = len(all_findings) - len(verified)
+        unverified = unverified_target_finding_count(all_findings)
         tool_states = ", ".join(
             f"{item.tool}:{item.status}" for item in sorted(run.tool_runs, key=lambda item: item.tool)
         ) or "không có trạng thái tool chi tiết"
         return (
             f"{label} · lượt #{run.display_number} · trạng thái={run.status}; "
-            f"finding evidence-backed={len(verified)} ({severity_text}); "
+            f"finding evidence-backed={len(representatives)} ({severity_text}); "
             f"loại do thiếu/không khớp raw evidence={unverified}; tool={tool_states}."
         )
 
     lines = ["Chỉ gồm dữ liệu của repository generation hiện tại; finding phải khớp raw output scanner."]
     if latest_code:
         lines.append(render_stream("Code Scan", latest_code))
-    for profile in ("baseline", "active", "legacy"):
+    for profile, label in (("baseline", "DAST Baseline"), ("active", "DAST Active"),
+                           ("discovery_only", "DAST chỉ khám phá và phân tích thụ động"), ("legacy", "DAST cũ")):
         run = latest_dast_by_profile.get(profile)
         if run:
-            profile_label = "DAST cũ" if profile == "legacy" else f"DAST {profile.capitalize()}"
-            lines.append(render_stream(profile_label, run))
+            lines.append(render_stream(f"{label} · {auth_context_label(run)}", run))
     return "\n".join(lines)
 
 
 register_finding_routes(
     app, SessionLocal, project_access_required, _restore_auto_closed_findings,
     assign_project_scan_numbers, _is_empty_stopped_result, evidence_backed_findings,
-    _summary_representatives, SEVERITY_ORDER, _manual_fixed_reappearance,
+    _summary_representatives, _finding_summary_key, _finding_summary_groups, SEVERITY_ORDER, _manual_fixed_reappearance,
     _reappearance_assistant_question, _ai_quality_stats, _ai_remediation_view,
-    _dast_origin_aggregation, _project_assignable_members, _is_sla_overdue,
+    _dast_origin_aggregation, _project_assignable_members,
 )
 
 register_assistant_routes(
@@ -1349,59 +1055,6 @@ register_assistant_routes(
     _ai_repository_setup_context, _ai_scan_summary_context,
     _local_runtime_setup_answer, _public_runtime_setup_answer,
 )
-
-
-# GitHub webhook
-def verify_github_signature(payload_body: bytes, signature_header: str, secret: str) -> bool:
-    """
-    Xác thực request THẬT SỰ đến từ GitHub, không phải ai đó giả mạo gọi vào
-    endpoint để kích hoạt quét khống. GitHub ký mỗi request bằng HMAC-SHA256
-    dùng webhook_secret đã cấu hình - ta tự tính lại chữ ký, so sánh xem có
-    khớp không (dùng hmac.compare_digest để tránh timing attack).
-    """
-    if not signature_header or not signature_header.startswith("sha256="):
-        return False
-    expected = "sha256=" + hmac.new(
-        secret.encode(), payload_body, hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
-
-
-def normalize_webhook_public_base_url(value: str) -> str:
-    """Accept only a public HTTPS base URL for the GitHub callback address."""
-    value = (value or "").strip().rstrip("/")
-    if not value:
-        return ""
-    parsed = urlparse(value)
-    hostname = (parsed.hostname or "").lower()
-    if (parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment
-            or hostname in {"localhost", "127.0.0.1", "::1"}):
-        raise ValueError("URL webhook công khai phải là HTTPS, không dùng localhost và không có query.")
-    return value
-
-
-def webhook_callback_url(project: Project) -> str:
-    """Return the externally reachable callback URL when one is configured."""
-    configured = project.webhook_public_base_url or os.environ.get("SECPIPE_PUBLIC_URL", "")
-    try:
-        base_url = normalize_webhook_public_base_url(configured)
-    except ValueError:
-        base_url = ""
-    return f"{base_url}/webhook/{project.id}" if base_url else ""
-
-
-def canonical_github_repo_url(value: str) -> str:
-    """Normalize GitHub HTTPS/SSH URLs before comparing webhook provenance."""
-    value = (value or "").strip().rstrip("/")
-    if value.startswith("git@github.com:"):
-        value = "https://github.com/" + value.split(":", 1)[1]
-    parsed = urlparse(value)
-    if parsed.hostname and parsed.hostname.lower() == "github.com":
-        path = parsed.path.rstrip("/")
-        if path.endswith(".git"):
-            path = path[:-4]
-        return f"github.com{path}".lower()
-    return value.removesuffix(".git").lower()
 
 
 register_project_routes(
@@ -1416,13 +1069,29 @@ def _queue_scan(session, project_id: int, commit_hash: str | None, trigger: str,
                 dast_api_definition_url: str | None = None,
                 dast_web_discovery: str | None = None,
                 code_scan_include_paths: str | None = None,
-                scan_mode: str = "full") -> ScanRun:
+                scan_mode: str = "full", task_limit_seconds: int | None = None) -> ScanRun | None:
     """Persist a visible queued job before starting the worker thread."""
+    if scan_scope == "dast":
+        # Serialize the second check and INSERT, even for simultaneous POSTs.
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            if not connection.connection.driver_connection.in_transaction:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            session.query(Project.id).filter_by(id=project_id).with_for_update().one()
+        busy = session.query(ScanRun.id).filter(
+            ScanRun.project_id == project_id, ScanRun.scan_scope == "dast",
+            ScanRun.status.in_(("queued", "running", "stopping", "cancelling")),
+        ).first()
+        if busy:
+            session.rollback()
+            return None
     project = session.get(Project, project_id)
     scan_run = ScanRun(
         project_id=project_id, commit_hash=commit_hash, trigger=trigger,
         display_order=_next_project_scan_display_order(session, project_id),
-        created_at=datetime.now(timezone.utc), status="queued", scan_scope=scan_scope,
+        task_limit_seconds=task_limit_seconds if scan_scope == "dast" else None,
+        created_at=datetime.now(timezone.utc), started_at=null(), status="queued", scan_scope=scan_scope,
         repository_generation=(project.repository_generation if project else 1),
         scan_profile=scan_profile or ("code" if scan_scope == "code" else "legacy"),
         dast_scan_preset=dast_scan_preset if scan_scope == "dast" else None,
@@ -1436,6 +1105,7 @@ def _queue_scan(session, project_id: int, commit_hash: str | None, trigger: str,
             else (project.code_scan_include_paths if project and scan_scope == "code" else None)
         ),
         code_scan_exclude_paths=(project.code_scan_exclude_paths if project and scan_scope == "code" else None),
+        code_scan_include_tests=(project.code_scan_include_tests if project and scan_scope == "code" else None),
     )
     session.add(scan_run)
     session.commit()
@@ -1448,7 +1118,7 @@ def _run_scan_in_background(project_id: int, scan_run_id: int):
     project = session.get(Project, project_id)
     scan_run = session.get(ScanRun, scan_run_id)
     scan_scope = scan_run.scan_scope if scan_run else None
-    if not project or not scan_run:
+    if not project or not scan_run or scan_run.project_id != project_id:
         SessionLocal.remove()
         return
     try:
@@ -1461,18 +1131,31 @@ def _run_scan_in_background(project_id: int, scan_run_id: int):
                               .filter_by(project_id=project_id, scan_run_id=scan_run_id).first())
             if pending_change:
                 pending_change.status = (
-                    "scanned" if completed_run.status in {"completed", "partial", "stopped"} else "failed"
+                    "scanned" if completed_run.status == "completed" else "failed"
                 )
                 pending_change.reviewed_at = datetime.now(timezone.utc)
                 session.commit()
     except Exception as e:
-        session.expire(scan_run)
-        if scan_run.status in {"queued", "running", "stopping", "cancelling"}:
-            scan_run.status = "failed"
-            scan_run.finished_at = datetime.now(timezone.utc)
-            scan_run.error_message = (summarize_dast_failure(e)
-                                      if scan_run.scan_scope == "dast" else str(e))
-            session.commit()
+        session.rollback()
+        scan_run = session.query(ScanRun).filter_by(id=scan_run_id, project_id=project_id).first()
+        if not scan_run or scan_run.status not in {"queued", "running", "stopping", "cancelling"}:
+            return
+        scan_run.status = "failed"
+        scan_run.finished_at = datetime.now(timezone.utc)
+        storage_error = scan_scope == "dast" and isinstance(e, SQLAlchemyError)
+        if storage_error:
+            scan_run.task_end_reason = "storage_error"
+        elif is_timeout(e):
+            scan_run.task_end_reason = "tool_timeout"
+        elif scan_scope == "dast":
+            scan_run.task_end_reason = "execution_error"
+        scan_run.error_message = ("Không lưu được kết quả của lượt quét." if storage_error else
+                                  "Công cụ hết thời gian chờ." if is_timeout(e) else
+                                  summarize_dast_failure(e) if scan_run.scan_scope == "dast" else str(e))
+        session.query(ScanToolRun).filter_by(scan_run_id=scan_run_id, status="running").update(
+            {ScanToolRun.status: "failed", ScanToolRun.finished_at: scan_run.finished_at},
+            synchronize_session=False)
+        session.commit()
         if scan_scope == "code":
             pending_change = (session.query(PendingCodeChange)
                               .filter_by(project_id=project_id, scan_run_id=scan_run_id).first())
@@ -1538,7 +1221,7 @@ register_scan_routes(
     _queue_scan, lambda project_id, scan_run_id: dispatch_scan_job(project_id, scan_run_id),
     verify_github_signature, canonical_github_repo_url, _current_dast_readiness,
     _dast_auth_for_readiness, _dast_readiness_signature, _dast_readiness_session_key,
-    VIETNAM_TZ, docker_runtime_status, check_dast_readiness, write_audit_log,
+    VIETNAM_TZ, docker_runtime_status, check_dast_readiness, write_audit_log, DAST_READINESS_TTL_SECONDS,
 )
 
 register_scan_history_routes(
@@ -1550,6 +1233,7 @@ register_dast_config_routes(
     app, SessionLocal, project_access_required, owner_required, write_audit_log,
     _reject_transient_dast_auth_url, _dast_readiness_session_key,
     lambda *args, **kwargs: detect_dast_auth_configuration(*args, **kwargs),
+    _dast_readiness_signature,
 )
 
 

@@ -4,30 +4,112 @@ For horizontally scaled production, replace the in-memory limiter with Redis.
 """
 
 import os
+import hashlib
+import sqlite3
+import time
+from contextlib import closing
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 
 class MemoryRateLimiter:
-    def __init__(self):
+    def __init__(self, max_keys: int = 10_000):
         self._events = defaultdict(deque)
         self._lock = Lock()
+        self._max_keys = max(1, max_keys)
+
+    def _reserve_key(self, key: str) -> deque:
+        if key not in self._events and len(self._events) >= self._max_keys:
+            self._events.pop(next(iter(self._events)), None)
+        return self._events[key]
+
+    def _prune(self, key: str, window_seconds: int, now: datetime) -> deque:
+        events = self._events.get(key)
+        if events is None:
+            return deque()
+        cutoff = now - timedelta(seconds=window_seconds)
+        while events and events[0] < cutoff:
+            events.popleft()
+        if not events:
+            self._events.pop(key, None)
+            return deque()
+        return events
+
+    def available(self, key: str, limit: int, window_seconds: int) -> bool:
+        """Check a limit without charging a successful login attempt."""
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            return len(self._prune(key, window_seconds, now)) < limit
 
     def allowed(self, key: str, limit: int, window_seconds: int) -> bool:
         now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(seconds=window_seconds)
         with self._lock:
-            events = self._events[key]
-            while events and events[0] < cutoff:
-                events.popleft()
+            events = self._prune(key, window_seconds, now)
             if len(events) >= limit:
                 return False
+            if key not in self._events:
+                events = self._reserve_key(key)
             events.append(now)
             return True
 
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._events.pop(key, None)
+
 
 rate_limiter = MemoryRateLimiter()
+
+
+class SQLiteRateLimiter:
+    """Persist limits across restarts and local workers without storing identifiers."""
+
+    def __init__(self, path: str):
+        self.path = str(path)
+        with closing(self._connect()) as connection:
+            with connection:
+                connection.execute('CREATE TABLE IF NOT EXISTS rate_limit_events (key_hash TEXT NOT NULL, occurred REAL NOT NULL, expires REAL NOT NULL)')
+                connection.execute('CREATE INDEX IF NOT EXISTS rate_limit_key_time ON rate_limit_events (key_hash, occurred)')
+                connection.execute('CREATE INDEX IF NOT EXISTS rate_limit_expiry ON rate_limit_events (expires)')
+
+    def _connect(self):
+        return sqlite3.connect(self.path, timeout=5)
+
+    def _check(self, key: str, limit: int, window_seconds: int, consume: bool) -> bool:
+        digest = hashlib.sha256(key.encode('utf-8')).hexdigest()
+        now = time.time()
+        try:
+            with closing(self._connect()) as connection:
+                with connection:
+                    connection.execute('BEGIN IMMEDIATE')
+                    connection.execute('DELETE FROM rate_limit_events WHERE expires <= ?', (now,))
+                    count = connection.execute(
+                        'SELECT COUNT(*) FROM rate_limit_events WHERE key_hash = ? AND occurred >= ?',
+                        (digest, now - window_seconds),
+                    ).fetchone()[0]
+                    if count >= limit:
+                        return False
+                    if consume:
+                        connection.execute('INSERT INTO rate_limit_events VALUES (?, ?, ?)',
+                                           (digest, now, now + window_seconds))
+                    return True
+        except sqlite3.Error:
+            return False
+
+    def available(self, key: str, limit: int, window_seconds: int) -> bool:
+        return self._check(key, limit, window_seconds, False)
+
+    def allowed(self, key: str, limit: int, window_seconds: int) -> bool:
+        return self._check(key, limit, window_seconds, True)
+
+    def clear(self, key: str) -> None:
+        digest = hashlib.sha256(key.encode('utf-8')).hexdigest()
+        try:
+            with closing(self._connect()) as connection:
+                with connection:
+                    connection.execute('DELETE FROM rate_limit_events WHERE key_hash = ?', (digest,))
+        except sqlite3.Error:
+            pass
 
 
 def environment_is_production(environ=None) -> bool:
@@ -76,7 +158,7 @@ def validate_production_debug(environ=None) -> None:
         )
 
 
-def security_response_headers(*, https_enabled: bool) -> dict[str, str]:
+def security_response_headers(*, https_enabled: bool, script_nonce: str | None = None) -> dict[str, str]:
     """Return browser controls compatible with the app's local assets and fonts."""
     headers = {
         "Content-Security-Policy": (
@@ -84,7 +166,7 @@ def security_response_headers(*, https_enabled: bool) -> dict[str, str]:
             "form-action 'self'; img-src 'self' data:; "
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "font-src 'self' data: https://fonts.gstatic.com; "
-            "script-src 'self' 'unsafe-inline'; connect-src 'self'"
+            "script-src 'self'" + (f" 'nonce-{script_nonce}'" if script_nonce else "") + "; connect-src 'self'"
         ),
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "strict-origin-when-cross-origin",

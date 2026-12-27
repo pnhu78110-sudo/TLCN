@@ -38,6 +38,18 @@ def test_django_template_project_is_classified_as_traditional_mpa(tmp_path):
     result = analyze_web_architecture(tmp_path)
     assert result["classification"] == "traditional_mpa"
     assert result["client_spider_hint"] is False
+    assert result["openapi_probe_hint"] is False
+
+
+def test_static_openapi_resource_or_fastapi_enables_bounded_openapi_probe_hint(tmp_path):
+    (tmp_path / "requirements.txt").write_text("fastapi>=0.110\n", encoding="utf-8")
+    (tmp_path / "openapi.local.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
+
+    result = analyze_web_architecture(tmp_path)
+
+    assert result["classification"] == "api_service_or_unknown"
+    assert result["openapi_probe_hint"] is True
+    assert any("OpenAPI" in item for item in result["openapi_probe_reasons"])
 
 
 def test_unknown_repository_is_not_overclassified(tmp_path):

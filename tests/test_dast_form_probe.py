@@ -82,6 +82,21 @@ def test_network_error_is_not_exposed_to_user():
         detect_form_post_fields("http://example.test", "http://example.test/login", http_get=fail)
 
 
+def test_rate_limited_login_page_reports_rate_limit_without_retrying():
+    calls = []
+
+    def rate_limited(url, **_kwargs):
+        calls.append(url)
+        return _Response("", status=429, url=url)
+
+    login_url = "http://example.test/login"
+    with pytest.raises(FormProbeError, match=r"giới hạn lượt truy cập \(HTTP 429\)") as error:
+        detect_form_post_fields("http://example.test", login_url, http_get=rate_limited)
+
+    assert error.value.kind == "http_status"
+    assert calls == [login_url]
+
+
 def test_refuses_external_redirect_before_fetching_it():
     calls = []
 

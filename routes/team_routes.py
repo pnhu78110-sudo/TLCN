@@ -3,7 +3,7 @@
 from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 
-from models import AuditLog, Project, Team, TeamMember, User
+from models import AuditLog, Notification, Project, Team, TeamMember, User
 
 
 def register_team_routes(app, session_factory, write_audit_log):
@@ -52,6 +52,14 @@ def register_team_routes(app, session_factory, write_audit_log):
             flash("Người dùng đã là thành viên của team.", "error")
         else:
             db_session.add(TeamMember(team_id=team_id, user_id=user.id, role=role))
+            team = db_session.get(Team, team_id)
+            anchor_project = (db_session.query(Project).filter_by(team_id=team_id)
+                              .order_by(Project.id).first())
+            if anchor_project and user.id != current_user.id:
+                db_session.add(Notification(
+                    user_id=user.id, project_id=anchor_project.id, kind="team_member_added",
+                    message=f"Bạn đã được thêm vào nhóm {team.name}.",
+                ))
             write_audit_log(
                 db_session, "team.member_added", team_id=team_id,
                 details=f"Added user_id={user.id} as {role}",

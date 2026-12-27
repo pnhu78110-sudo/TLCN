@@ -22,13 +22,14 @@ from urllib.parse import urljoin, urlsplit
 import requests
 
 from .dast_form_probe import FormProbeError, detect_form_post_fields
+from .dast_scope import is_dast_url_in_scope
 
 
 _OAUTH_PATH = re.compile(r"(?:^|/)(?:oauth2?|openid-connect|connect)/(?:token|v\d+/token)(?:/|$)|(?:^|/)token(?:/|$)", re.I)
 _API_PATH = re.compile(r"(?:^|/)(?:api|v\d+)(?:/|$)|(?:login|signin|sign-in|auth)(?:/|$)", re.I)
 _MODERN_ARCHITECTURES = {"spa", "full_stack_hybrid", "spa_separate_backend"}
 _MAX_OPENAPI_BYTES = 512 * 1024
-_OPENAPI_CANDIDATES = ("openapi.json", "swagger.json", "v3/api-docs", "api-docs")
+_OPENAPI_CANDIDATES = ("openapi.json", "swagger.json", "v3/api-docs", "api-docs", "docs")
 _USERNAME_KEYS = ("email", "username", "identifier", "login", "account", "user")
 _PASSWORD_KEYS = ("password", "passcode", "passwd")
 _TOKEN_KEY = re.compile(r"^(?:access[_-]?token|token|jwt|id[_-]?token)$", re.I)
@@ -40,20 +41,7 @@ def _effective_port(parts) -> int:
 
 def _same_scope(candidate_url: str, target_url: str) -> bool:
     """Keep the optional OpenAPI read inside the submitted target scope."""
-    try:
-        candidate, target = urlsplit(candidate_url), urlsplit(target_url)
-        if candidate.scheme.lower() not in {"http", "https"}:
-            return False
-        if candidate.scheme.lower() != target.scheme.lower():
-            return False
-        if (candidate.hostname or "").lower() != (target.hostname or "").lower():
-            return False
-        if _effective_port(candidate) != _effective_port(target):
-            return False
-        target_path = target.path.rstrip("/")
-        return not target_path or candidate.path == target_path or candidate.path.startswith(target_path + "/")
-    except ValueError:
-        return False
+    return is_dast_url_in_scope(candidate_url, target_url)
 
 
 def _openapi_urls(target_url: str, explicit_url: str = "") -> list[str]:
@@ -102,7 +90,13 @@ def _load_openapi_document(target_url: str, explicit_url: str = "", *, http_get=
     DAST configuration must not require Docker/ZAP, and an unavailable or
     unsupported document must never stop a normal web configuration.
     """
-    for candidate in _openapi_urls(target_url, explicit_url):
+    candidates = _openapi_urls(target_url, explicit_url)
+    seen = set()
+    while candidates:
+        candidate = candidates.pop(0)
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         response = None
         try:
             response = http_get(
@@ -114,6 +108,24 @@ def _load_openapi_document(target_url: str, explicit_url: str = "", *, http_get=
                 continue
             final_url = str(getattr(response, "url", "") or candidate)
             if not _same_scope(final_url, target_url):
+                continue
+            content_type = str(getattr(response, 'headers', {}).get('Content-Type', '')).lower()
+            if 'html' in content_type and urlsplit(candidate).path.rstrip('/').endswith('/docs'):
+                chunks, size = [], 0
+                for chunk in response.iter_content(chunk_size=16_384, decode_unicode=False):
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _MAX_OPENAPI_BYTES:
+                        break
+                    chunks.append(chunk)
+                if size <= _MAX_OPENAPI_BYTES:
+                    html = b''.join(chunks).decode('utf-8', 'replace')
+                    if 'SwaggerUIBundle' in html:
+                        match = re.search(r'''\burl\s*:\s*["']([^"']+)["']''', html)
+                        spec = urljoin(candidate, match.group(1)) if match else ''
+                        if spec and _same_scope(spec, target_url) and not urlsplit(spec).query and not urlsplit(spec).fragment:
+                            candidates.insert(0, spec)
                 continue
             document = _read_json_response(response)
             if isinstance(document, dict) and isinstance(document.get("paths"), dict) and (
@@ -256,10 +268,16 @@ def _openapi_auth_hints(document: dict | None, target_url: str, login_url: str) 
     operation = _operation_for_login(document, target_url, login_url)
     if not operation:
         return {}
-    request_properties = _schema_properties(document, _request_schema(document, operation))
+    try:
+        request_properties = _schema_properties(document, _request_schema(document, operation))
+    except RecursionError:
+        return {}
     username_field = _preferred_property(request_properties, _USERNAME_KEYS)
     password_field = _preferred_property(request_properties, _PASSWORD_KEYS)
-    token_path = _token_path(document, _response_schema(document, operation))
+    try:
+        token_path = _token_path(document, _response_schema(document, operation))
+    except RecursionError:
+        token_path = None
     hints = {key: value for key, value in {
         "username_field": username_field,
         "password_field": password_field,
@@ -272,6 +290,28 @@ def _openapi_auth_hints(document: dict | None, target_url: str, login_url: str) 
 
 def _looks_like_oauth_token_url(login_url: str) -> bool:
     return bool(_OAUTH_PATH.search(urlsplit(login_url).path or ""))
+
+
+def _openapi_password_token_url(document, target_url, login_url):
+    if not isinstance(document, dict):
+        return False
+    components = document.get('components')
+    schemes = components.get('securitySchemes', {}) if isinstance(components, dict) else {}
+    if not isinstance(schemes, dict):
+        return False
+    for scheme in schemes.values():
+        scheme = _resolve_local_ref(document, scheme)
+        flows = scheme.get('flows', {}) if isinstance(scheme, dict) and scheme.get('type') == 'oauth2' else {}
+        password = flows.get('password', {}) if isinstance(flows, dict) else {}
+        token_url = password.get('tokenUrl') if isinstance(password, dict) else None
+        if isinstance(token_url, str):
+            try:
+                resolved = urljoin(target_url.rstrip('/') + '/', token_url)
+            except ValueError:
+                continue
+            if _same_scope(resolved, target_url) and resolved.rstrip('/') == login_url.rstrip('/'):
+                return True
+    return False
 
 
 def _looks_like_api_url(login_url: str) -> bool:
@@ -292,6 +332,7 @@ def detect_dast_auth_configuration(
     api_definition_url: str = "",
     form_detector=detect_form_post_fields,
     openapi_loader=_load_openapi_document,
+    api_backend_hint=False,
 ) -> dict:
     """Return a non-secret DAST authentication configuration suggestion.
 
@@ -299,9 +340,19 @@ def detect_dast_auth_configuration(
     tokens and values from hidden fields are never read, returned or stored by
     this helper.
     """
+    openapi_document = None
+    openapi_loaded = False
     try:
         form = form_detector(target_url, login_url)
     except FormProbeError as error:
+        if getattr(error, 'kind', '') == 'method_not_allowed' and not api_backend_hint:
+            openapi_document = openapi_loader(target_url, api_definition_url) if openapi_loader else None
+            openapi_loaded = True
+            hints = _openapi_auth_hints(openapi_document, target_url, login_url)
+            if not (_looks_like_oauth_token_url(login_url) or
+                    _openapi_password_token_url(openapi_document, target_url, login_url)) and not (
+                    hints.get('username_field') and hints.get('password_field')):
+                raise
         # Keep an unreachable login URL as an explicit error.
         if getattr(error, "kind", "unsupported") in {
             "scope", "unavailable", "http_status", "redirect",
@@ -324,7 +375,8 @@ def detect_dast_auth_configuration(
 
     classification = str((architecture or {}).get("classification") or "")
     # Prefer same-scope OpenAPI field hints when available.
-    openapi_document = openapi_loader(target_url, api_definition_url) if openapi_loader else None
+    if not openapi_loaded:
+        openapi_document = openapi_loader(target_url, api_definition_url) if openapi_loader else None
     openapi_hints = _openapi_auth_hints(openapi_document, target_url, login_url)
     username_field = _api_username_field(username)
     username_field = openapi_hints.get("username_field", username_field)
@@ -332,7 +384,7 @@ def detect_dast_auth_configuration(
     token_path = openapi_hints.get("token_path", "token")
     hint_reason = (" " + openapi_hints["source"] + " đã cung cấp tên field/token."
                    if openapi_hints else "")
-    if _looks_like_oauth_token_url(login_url):
+    if _looks_like_oauth_token_url(login_url) or _openapi_password_token_url(openapi_document, target_url, login_url):
         return {
             "mode": "oauth2_password",
             "login_url": login_url,
@@ -347,7 +399,7 @@ def detect_dast_auth_configuration(
             "reason": "URL đăng nhập có dạng OAuth2/OIDC token endpoint." + hint_reason,
         }
     # Prefer repository evidence over an API-like login path.
-    if classification in _MODERN_ARCHITECTURES:
+    if classification in _MODERN_ARCHITECTURES and not api_backend_hint:
         return {
             "mode": "browser",
             "login_url": login_url,
@@ -361,7 +413,7 @@ def detect_dast_auth_configuration(
             "label": "Đăng nhập trình duyệt",
             "reason": "Mã nguồn có dấu hiệu SPA/full-stack; không thấy form POST truyền thống.",
         }
-    if _looks_like_api_url(login_url) or classification == "api_service_or_unknown":
+    if api_backend_hint or _looks_like_api_url(login_url) or classification == "api_service_or_unknown":
         return {
             "mode": "api_jwt",
             "login_url": login_url,

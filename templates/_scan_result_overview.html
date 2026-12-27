@@ -1,0 +1,39 @@
+<div id="scan-result-overview">
+  {% if run.status in ('failed', 'stopped', 'partial', 'cancelled') %}
+    <p class="scan-notice">{{ run.status|scan_status_label }} · {{ run|dast_failure_notice or 'Kết quả chỉ phản ánh bằng chứng đã lưu.' }}</p>
+  {% endif %}
+  <div class="scan-summary-grid{% if cards|length == 4 %} dast-overview-metrics{% endif %}">
+    {% for label, value, note in cards %}
+      <div class="scan-summary" data-result-metric>
+        <span>{{ label }}</span><strong>{{ '{:,}'.format(value)|replace(',', '.') if value is not none else '—' }}</strong>
+        {% if note or value is none %}<small>{{ note or 'Chưa đủ dữ liệu' }}</small>{% endif %}
+      </div>
+    {% endfor %}
+  </div>
+  {% if levels is not none %}
+    <dl class="scan-discovery-counts">
+      {% for key in ['critical','high','medium','low','informational','unknown'] %}
+        {% if key in ['critical','high','medium','low'] or (key == 'informational' and not dast) or (key == 'unknown' and levels[key]) %}
+        <div><dt>{{ 'Chưa xác định' if key == 'unknown' else key|capitalize }}</dt><dd>{{ levels[key] }}</dd></div>
+        {% endif %}
+      {% endfor %}
+    </dl>
+  {% endif %}
+  <section class="panel scan-section">
+    <div class="scan-section-head"><h3>Rủi ro cần xử lý</h3></div>
+    {% for f in prioritized %}
+      <a class="scan-risk-row" href="{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}">
+        <span class="sev-pill {{ f.severity }}">{{ f.severity|capitalize }}</span>
+        <strong>{{ f.title }}{% if not dast and f.file_path %}<small class="scan-risk-location scan-path">{{ f.file_path }}{% if f.line_number %}:{{ f.line_number }}{% endif %}</small>{% endif %}</strong><span>{{ finding_status_label(f.status) }}</span>
+      </a>
+    {% else %}
+      <p class="sub">{{ 'Chưa có dữ liệu để đánh giá.' if levels is none else 'Không có rủi ro chờ xử lý trong kết quả đã lưu.' }}</p>
+    {% endfor %}
+    <div class="scan-tech-nav">
+      <a class="scan-detail-link" href="{{ result_url('findings', finding_severity='all', finding_status='all') }}">Xem tất cả finding →</a>
+      {% if show_inventory %}
+      <a class="filter-chip" href="{{ url_for('dast_inventory', project_id=project.id) }}">Mở danh mục endpoint</a>
+      {% endif %}
+    </div>
+  </section>
+</div>

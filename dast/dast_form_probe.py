@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
+from .dast_scope import is_dast_url_in_scope
 
 
 _MAX_HTML_BYTES = 384 * 1024
@@ -35,18 +36,7 @@ def _effective_port(parts):
 
 def _same_scope(candidate_url: str, target_url: str) -> bool:
     """Return whether a URL stays at the target origin and path prefix."""
-    try:
-        candidate, target = urlsplit(candidate_url), urlsplit(target_url)
-        if candidate.scheme.lower() != target.scheme.lower():
-            return False
-        if (candidate.hostname or "").lower() != (target.hostname or "").lower():
-            return False
-        if _effective_port(candidate) != _effective_port(target):
-            return False
-        target_path = target.path.rstrip("/")
-        return not target_path or candidate.path == target_path or candidate.path.startswith(target_path + "/")
-    except ValueError:
-        return False
+    return is_dast_url_in_scope(candidate_url, target_url)
 
 
 class _FormParser(HTMLParser):
@@ -214,8 +204,14 @@ def detect_form_post_fields(target_url: str, login_url: str, *, http_get=request
     if response is None:
         raise FormProbeError("Không thể mở trang đăng nhập để tự nhận form.", kind="unavailable")
     try:
+        if response.status_code == 429:
+            raise FormProbeError(
+                "Trang đăng nhập đang giới hạn lượt truy cập (HTTP 429). Hãy chờ rồi kiểm tra lại.",
+                kind="http_status",
+            )
         if response.status_code < 200 or response.status_code >= 400:
-            raise FormProbeError(f"Login URL trả HTTP {response.status_code}; chưa thể đọc form.", kind="http_status")
+            raise FormProbeError(f"Login URL trả HTTP {response.status_code}; chưa thể đọc form.",
+                                 kind="method_not_allowed" if response.status_code == 405 else "http_status")
         final_url = str(getattr(response, "url", "") or current_url)
         if not _same_scope(final_url, target_url):
             raise FormProbeError("Trang đăng nhập chuyển hướng ra ngoài phạm vi Target DAST.", kind="redirect")

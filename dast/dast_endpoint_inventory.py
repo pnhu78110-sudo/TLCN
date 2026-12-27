@@ -13,6 +13,8 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+from sqlalchemy import tuple_
+
 from models import DastEndpointInventory, ScanRun
 
 
@@ -24,6 +26,14 @@ _STATIC_PATH = re.compile(
     r"(?:^|/)(?:_+next(?:js)?(?:[._/-]|$)|assets?(?:/|$)|static(?:/|$)|build(?:/|$)|dist(?:/|$))|"
     r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot)$", re.I)
 _DYNAMIC_MARKERS = re.compile(r"[{}<>:*]")
+
+
+def is_legacy_active_discovery(run, discovery):
+    """Old Active exports can mix crawler URLs and prior requestor seeds."""
+    if getattr(run, "scan_profile", None) != "active" or not isinstance(discovery, dict):
+        return False
+    receipt = discovery.get("active_routes")
+    return not isinstance(receipt, dict) or receipt.get("discovery_isolated") is not True
 
 
 def _now():
@@ -99,20 +109,8 @@ def refresh_endpoint_seed_safety(session, project_id: int, repository_generation
 def _same_scope(url: str, target: str | None) -> bool:
     if not target:
         return False
-    try:
-        candidate, configured = urlsplit(url), urlsplit(target)
-        if candidate.scheme.lower() != configured.scheme.lower():
-            return False
-        if (candidate.hostname or "").lower() != (configured.hostname or "").lower():
-            return False
-        def port(parts):
-            return parts.port or (443 if parts.scheme.lower() == "https" else 80)
-        if port(candidate) != port(configured):
-            return False
-        base = configured.path.rstrip("/")
-        return not base or candidate.path == base or candidate.path.startswith(base + "/")
-    except ValueError:
-        return False
+    from .dast_scope import is_dast_url_in_scope
+    return is_dast_url_in_scope(url, target)
 
 
 def _has_repeated_scope_base_path(url: str, target: str | None) -> bool:
@@ -177,11 +175,20 @@ def entries_from_routes(routes: object) -> list[dict]:
         if not path:
             continue
         dynamic, eligible = path_flags(path)
-        entries.append({
-            "origin_scope": "auto", "target_key": "", "method": method,
-            "path": path, "source": "code", "dynamic_path": dynamic,
-            "seed_eligible": eligible if method == "GET" else 0,
-        })
+        sources = route.get("sources") if isinstance(route.get("sources"), list) else []
+        source_kinds = {route.get("source_kind"), *sources}
+        source_kinds.update(route.get("source_kinds", []) if isinstance(route.get("source_kinds"), list) else [])
+        entry_sources = []
+        if "repository_openapi" in source_kinds:
+            entry_sources.append("openapi")
+        if "source_code" in source_kinds or not source_kinds.intersection({"repository_openapi"}):
+            entry_sources.append("code")
+        for source in entry_sources:
+            entries.append({
+                "origin_scope": "auto", "target_key": "", "method": method,
+                "path": path, "source": source, "dynamic_path": dynamic,
+                "seed_eligible": eligible if method == "GET" else 0,
+            })
     return entries
 
 
@@ -238,22 +245,22 @@ def entries_from_discovery(discovery: object, target: str, extra_origin: str | N
     if not isinstance(discovery, dict):
         return []
     raw = []
-    requests = discovery.get("requests")
-    if isinstance(requests, dict) and isinstance(requests.get("items"), list):
+    request_observations = discovery.get("requests")
+    if isinstance(request_observations, dict) and isinstance(request_observations.get("items"), list):
         raw.extend((str(item.get("method") or "").upper(), item.get("url"), "dast")
-                   for item in requests["items"] if isinstance(item, dict))
+                   for item in request_observations["items"] if isinstance(item, dict))
     # Site-tree URLs are GET navigation hints.
     if isinstance(discovery.get("urls"), list):
         raw.extend(("GET", value, "dast_url") for value in discovery["urls"])
     # Retain only validated OpenAPI operation metadata.
     if isinstance(discovery.get("openapi_routes"), list):
-        target_base = target.rstrip("/")
         for item in discovery["openapi_routes"]:
             if not isinstance(item, dict):
                 continue
             path = normalize_path(item.get("path"))
-            if path:
-                raw.append((str(item.get("method") or "").upper(), target_base + path, "openapi"))
+            origin = item.get("origin") or target
+            if path and isinstance(origin, str) and (_same_scope(origin, target) or _same_scope(origin, extra_origin)):
+                raw.append((str(item.get("method") or "").upper(), origin.rstrip("/") + path, "openapi"))
 
     entries, seen = [], set()
     for method, value, source in raw:
@@ -287,7 +294,7 @@ def entries_from_discovery(discovery: object, target: str, extra_origin: str | N
 
 
 def upsert_endpoint_entries(session, project_id: int, entries: list[dict], run_id: int | None = None,
-                            repository_generation: int = 1) -> int:
+                            repository_generation: int = 1, expired=None) -> int:
     """Merge normalized entries, returning the number of accepted records.
 
     Callers own the transaction. Every record must already have passed a local
@@ -296,7 +303,24 @@ def upsert_endpoint_entries(session, project_id: int, entries: list[dict], run_i
     """
     accepted = 0
     now = _now()
-    for entry in entries:
+    # Only the final DAST save uses this checkpoint. Its caller rolls back the
+    # complete inventory savepoint on expiry, retaining the independent evidence.
+    existing = None
+    for index, entry in enumerate(entries):
+        if expired is not None and index % 128 == 0:
+            if expired():
+                break
+            if index:
+                session.flush()
+            keys = [(e["origin_scope"], e.get("target_key") or "", str(e.get("method") or "").upper(),
+                     normalize_path(e.get("path"))) for e in entries[index:index + 128]
+                    if isinstance(e, dict) and e.get("origin_scope") in {"target", "extra", "auto"}]
+            table = DastEndpointInventory
+            rows = session.query(table).filter(
+                table.project_id == project_id, table.repository_generation == repository_generation,
+                tuple_(table.origin_scope, table.target_key, table.method, table.path).in_(keys),
+            ).all() if keys else []
+            existing = {(r.origin_scope, r.target_key, r.method, r.path): r for r in rows}
         if not isinstance(entry, dict):
             continue
         origin_scope = entry.get("origin_scope")
@@ -306,7 +330,8 @@ def upsert_endpoint_entries(session, project_id: int, entries: list[dict], run_i
         source = entry.get("source")
         if origin_scope not in {"target", "extra", "auto"} or method not in _METHODS | {"UNKNOWN"} or not path:
             continue
-        record = (session.query(DastEndpointInventory)
+        key = (origin_scope, target_key, method, path)
+        record = existing.get(key) if existing is not None else (session.query(DastEndpointInventory)
                   .filter_by(project_id=project_id, repository_generation=repository_generation,
                              origin_scope=origin_scope,
                              target_key=target_key, method=method, path=path).one_or_none())
@@ -320,6 +345,8 @@ def upsert_endpoint_entries(session, project_id: int, entries: list[dict], run_i
                 first_seen_run_id=run_id, last_seen_run_id=run_id, created_at=now, updated_at=now,
             )
             session.add(record)
+            if existing is not None:
+                existing[key] = record
         else:
             record.dynamic_path = int(bool(record.dynamic_path or entry.get("dynamic_path", dynamic)))
             record.seed_eligible = int(bool(record.seed_eligible or entry.get("seed_eligible", eligible if method == "GET" else 0)))
@@ -435,11 +462,14 @@ def rebuild_endpoint_inventory_from_history(
     if target_snapshot and target:
         dast_runs = (query.filter(
             ScanRun.scan_scope == "dast",
+            ScanRun.status == "completed",
             ScanRun.dast_target_snapshot == target_snapshot,
         ).order_by(ScanRun.created_at.asc(), ScanRun.id.asc()).all())
         for run in dast_runs:
             try:
                 discovery = json.loads(run.dast_discovery_json or "{}")
+                if is_legacy_active_discovery(run, discovery):
+                    continue
                 entries = entries_from_discovery(discovery, target, extra_origin)
             except (TypeError, ValueError, AttributeError):
                 continue
@@ -488,7 +518,7 @@ def coverage_state(record) -> dict:
     """
     if bool(getattr(record, "observed_by_zap", False)):
         return {
-            "key": "observed", "label": "Đã ZAP quan sát",
+            "key": "observed", "label": "ZAP đã ghi nhận",
             "reason": "ZAP đã ghi nhận request hoặc site tree; chưa chứng minh Active Scan đã thử mọi tham số.",
         }
     has_catalogue_source = bool(
@@ -512,10 +542,10 @@ def coverage_state(record) -> dict:
         }
     if not bool(getattr(record, "seed_eligible", False)):
         return {
-            "key": "needs_manual_input", "label": "Không tự gửi an toàn",
+            "key": "needs_manual_input", "label": "Không đủ điều kiện gửi tự động",
             "reason": "Đường dẫn bị loại khỏi seed tự động để tránh thao tác nhạy cảm hoặc tài nguyên không phải endpoint.",
         }
     return {
-        "key": "not_observed", "label": "Chưa ZAP quan sát",
+        "key": "not_observed", "label": "ZAP chưa ghi nhận",
         "reason": "Có trong Code Scan hoặc OpenAPI nhưng chưa thấy trong request/site tree của ZAP.",
     }

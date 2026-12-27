@@ -1,0 +1,135 @@
+{% set discovery = run.dast_discovery or {} %}
+{% set meta = discovery.get('scan_metadata') or {} %}
+{% set tab = run.dast_tab %}
+{% set sections = [('runtime','Thông tin lượt quét','info'), ('urls','URL khám phá','link'), ('sources','Nguồn URL quét','layers'), ('active','Kiểm thử Active','bolt')] %}
+{% macro icon(key) -%}
+<svg class="ds-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  {% if key == 'info' %}<circle cx="12" cy="12" r="9.5"/><path d="M12 11v6m0-10v.5"/>
+  {% elif key == 'shield' %}<path d="M12 2 3.5 5.5v6c0 5.5 4.5 9 8.5 10.5 4-1.5 8.5-5 8.5-10.5v-6Z"/>
+  {% elif key == 'link' %}<path d="M9 15l6-6m-4.5-3 2-2a5.3 5.3 0 0 1 7.5 7.5l-2 2m-4.5 4.5-2 2A5.3 5.3 0 0 1 4 12.5l2-2"/>
+  {% elif key == 'layers' %}<path d="m12 3 10 5-10 5L2 8zm-10 9 10 5 10-5M2 16l10 5 10-5"/>
+  {% elif key == 'bolt' %}<path d="M14 2 4 14h7l-1 8 10-13h-7Z"/>
+  {% elif key == 'open' %}<path d="M14 3h7v7m0-7L10 14m0-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/>
+  {% elif key == 'back' %}<path d="M20 12H4m7-7-7 7 7 7"/>
+  {% elif key == 'check' %}<circle cx="12" cy="12" r="10"/><path d="m7.5 12 3 3 6-6"/>
+  {% endif %}
+</svg>
+{%- endmacro %}
+{% macro finding_count(kind) -%}
+  {{ run.dast_rule_types.get(kind, 0) if levels is not none else '—' }}
+{%- endmacro %}
+<div class="scan-detail-page ds-detail" data-dast-detail>
+  <header class="ds-heading">
+    <a href="{{ url_for('overview', project_id=project.id, _anchor='scan-history') }}" aria-label="Về lịch sử quét">{{ icon('back') }}</a>
+    <h2>Chi tiết lượt quét DAST <span>#{{ run.display_number }}</span></h2>
+    <span class="ds-status ds-{{ run.status }}">{% if run.status == 'completed' %}{{ icon('check') }}{% endif %}{{ run.status|scan_status_label }}</span>
+  </header>
+  {% if run.status in ('failed','stopped','cancelled','partial') %}
+    {% set failed_tool = run.tool_runs|selectattr('status','equalto','failed')|first %}
+    {% set issue = run|dast_failure_notice or run.error_message or (failed_tool.error_message if failed_tool else '') or run|task_note %}
+    {% if issue %}<p class="scan-notice" role="alert">{{ issue }}</p>{% endif %}
+  {% endif %}
+  {% if discovery.get('recoverable_xml_prolog_warnings') %}<p class="scan-notice">Lỗi đọc XML ở {{ discovery.recoverable_xml_prolog_warnings }} phản hồi.</p>{% endif %}
+  {% if discovery.get('active_replay_without_forced_user') %}<p class="scan-notice">Chưa xác minh phiên đăng nhập cho mọi yêu cầu Active.</p>{% endif %}
+  <div class="ds-metrics">
+    {% for label, value, note in cards %}
+      <div data-result-metric class="ds-metric">
+        <span class="ds-symbol">{{ icon(['shield','info','link','bolt'][loop.index0]) }}</span>
+        <div><span>{{ label }}</span><strong>{{ '{:,}'.format(value)|replace(',', '.') if value is not none else '—' }}</strong></div>
+      </div>
+    {% endfor %}
+  </div>
+  <dl class="ds-levels">
+    {% for key in ('critical','high','medium','low') %}
+      <div><dt>{{ key|capitalize }}:</dt><dd>{{ levels[key] if levels is not none else '—' }}</dd></div>
+    {% endfor %}
+  </dl>
+  {% if pair_panel %}
+    {% if pair_panel.options %}
+    <section class="ds-compare" aria-label="So sánh kết quả quét">
+      <div class="ds-compare-head">
+        <h3>So sánh kết quả quét</h3>
+        <details class="ds-pick">
+          <summary>{{ dict(pair_panel.options).get(pair_panel.selected, 'Chọn lượt đối chiếu') }}</summary>
+          <div>
+            {% for ref, label in pair_panel.options %}
+              <a href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, dast_tab=tab, compare_to=ref) }}"{% if ref == pair_panel.selected %} aria-current="true"{% endif %}>{{ label }}</a>
+            {% endfor %}
+          </div>
+        </details>
+      </div>
+      {% if pair_panel.selected %}
+        {% if pair_panel.differences %}<div class="ds-differences">{{ pair_panel.differences|join(' · ') }}</div>{% endif %}
+        <div class="ds-pair-results">
+          {% for group, label in [('only_current','Chỉ có ở #' ~ run.display_number), ('shared','Có ở cả hai lượt'), ('only_other','Chỉ có ở #' ~ pair_panel.number)] %}
+          <a href="{{ url_for('findings_list', project_id=project.id, scope='dast', run_id=(pair_panel.selected if group == 'only_other' else run.id), compare_current=run.id, compare_to=pair_panel.selected, compare_group=group) }}"><span>{{ label }}</span><strong>{{ pair_panel.counts[group] }}</strong></a>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+    {% else %}
+      <p class="ds-differences">Chưa có lượt đối chiếu</p>
+    {% endif %}
+  {% endif %}
+  <div class="ds-actions">
+    {% if run.status in ('completed','partial','stopped') %}
+      <a class="ds-primary" href="{{ url_for('findings_list', project_id=project.id, scope='dast', run_id=run.id) }}">{{ icon('open') }}Xem phát hiện bảo mật</a>
+    {% else %}
+      <button class="ds-primary" disabled>{{ icon('open') }}Xem phát hiện bảo mật</button>
+    {% endif %}
+    {% if show_inventory %}
+      <a href="{{ url_for('dast_inventory', project_id=project.id) }}">{{ icon('layers') }}Danh mục endpoint</a>
+    {% else %}
+      <button disabled>{{ icon('layers') }}Danh mục endpoint</button>
+    {% endif %}
+  </div>
+  <section class="ds-box">
+    <h3>Chi tiết kỹ thuật</h3>
+    <div class="ds-body">
+      <nav class="ds-nav" aria-label="Chi tiết kỹ thuật">
+        {% for key, name, symbol in sections %}
+          <a id="discovery-{{ key }}-tab" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, dast_tab=key, compare_to=request.args.get('compare_to') if pair_panel else none) }}"{% if tab == key %} aria-current="page"{% endif %}>{{ icon(symbol) }}{{ name }}</a>
+        {% endfor %}
+      </nav>
+      <section class="ds-pane" id="discovery-{{ tab }}" aria-labelledby="discovery-{{ tab }}-tab">
+        <h3>{{ dict(runtime='Thông tin lượt quét', urls='URL khám phá', sources='Nguồn URL quét', active='Kiểm thử Active')[tab] }}</h3>
+        {% if tab == 'runtime' %}
+          {% set phases = discovery.get('phase_seconds') or {} %}
+          {% set times = run.dast_timing.get('durations') or {} %}
+          {% set method = meta.get('auth_mode') or run.dast_saved_auth %}
+          <dl class="ds-info">
+            <div><dt>Công cụ</dt><dd>OWASP ZAP{% if meta.zap_version %} {{ meta.zap_version }}{% endif %}</dd></div>
+            <div><dt>Mục tiêu chính</dt><dd class="scan-path">{{ run.dast_target_snapshot|safe_discovery_url if run.dast_target_snapshot else '—' }}</dd></div>
+            <div><dt>Loại quét</dt><dd>{{ run.scan_profile|capitalize if run.scan_profile else '—' }}</dd></div>
+            <div><dt>Chế độ quét</dt><dd>{% if run.scan_profile == 'active' %}{{ dast_preset_label(run.dast_scan_preset or meta.preset) }}{% elif run.scan_profile == 'baseline' %}Thụ động{% else %}—{% endif %}</dd></div>
+            <div><dt>Xác thực</dt><dd>{{ {'none':'Không đăng nhập','form':'Biểu mẫu','browser':'Trình duyệt','api_jwt':'API JSON · JWT','oauth2_password':'OAuth2 Password'}.get(method, run|dast_auth_label) }}</dd></div>
+            <div><dt>Trạng thái</dt><dd>{{ run.status|scan_status_label }}</dd></div>
+            <div><dt>Bắt đầu</dt><dd>{{ run.started_at|vn_time('%d/%m/%Y %H:%M:%S') if run.started_at else '—' }}</dd></div>
+            <div><dt>Kết thúc</dt><dd>{{ run.finished_at|vn_time('%d/%m/%Y %H:%M:%S') if run.finished_at else '—' }}</dd></div>
+            <div><dt>Tổng thời gian</dt><dd>{{ run|scan_duration }}</dd></div>
+            <div><dt>Finding từ Passive</dt><dd>{{ finding_count('passive') }}</dd></div>
+            <div><dt>Finding từ Active</dt><dd>{{ finding_count('active') }}</dd></div>
+          </dl>
+          {% if phases or times or discovery.preflight_wall_seconds is number %}
+            <h4>Thời gian từng giai đoạn</h4>
+            <dl class="ds-info ds-phases">
+              {% for key,label in [('preparation','Chuẩn bị'), ('tool','Chạy công cụ'), ('processing','Xử lý dữ liệu'), ('storage','Lưu kết quả')] %}
+                {% if times.get(key) is number %}<div><dt>{{ label }}</dt><dd>{{ times[key]|round(3)|string|replace('.', ',') }} giây</dd></div>{% endif %}
+              {% endfor %}
+              {% if discovery.preflight_wall_seconds is number %}<div><dt>Kiểm tra sẵn sàng</dt><dd>{{ 'Dùng lại kết quả' if discovery.preflight_reused else discovery.preflight_wall_seconds|string|replace('.', ',') ~ ' giây' }}</dd></div>{% endif %}
+              {% for key,label in [('spider','Spider'), ('spiderClient','Client Spider'), ('spiderAjax','AJAX Spider'), ('requestor','Requestor'), ('passiveScan-wait','Chờ Passive'), ('activeScan','Active'), ('report','Xuất báo cáo ZAP')] %}
+                {% if phases.get(key) is number and (key != 'activeScan' or run.scan_profile == 'active') %}
+                  <div><dt>{{ label }}</dt><dd>{{ phases[key] }} giây</dd></div>
+                {% endif %}
+              {% endfor %}
+            </dl>
+          {% endif %}
+        {% elif tab == 'active' and run.scan_profile != 'active' %}
+          <p class="scan-empty">Không áp dụng cho {{ run.scan_profile|capitalize or 'lượt này' }}.</p>
+        {% else %}
+          {% include "_scan_run_info.html" %}
+        {% endif %}
+      </section>
+    </div>
+  </section>
+</div>

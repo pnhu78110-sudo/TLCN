@@ -106,7 +106,7 @@ assert.strictEqual(primary.filter.value, 'all');
 assert.strictEqual(primary.count.textContent, 'Hiển thị 1–15 / 20');
 tools[2].trigger('click');
 assert.strictEqual(primary.count.textContent, 'Hiển thị 1–3 / 3');
-assert.strictEqual(primary.label.textContent, 'Nguồn OSV báo có finding');
+assert.strictEqual(primary.label.textContent, 'Nguồn OSV báo có phát hiện');
 assert.deepStrictEqual(primary.columns.map(col => col.hidden), [true, true, false]);
 """
     subprocess.run([shutil.which("node"), "-e", harness, str(script_path)], check=True, timeout=10)

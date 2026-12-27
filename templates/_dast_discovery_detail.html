@@ -1,0 +1,291 @@
+{% macro finding_changes(diff, table) %}
+<details class="scan-disclosure"{% if table.selected %} open{% endif %}>
+  <summary>Thay đổi so với lượt {{ run.display_label_for(diff.previous_run_id) }} cùng chế độ quét</summary>
+  <p>{{ diff.shared }} phát hiện trùng · {{ diff.added_total }} xuất hiện thêm · {{ diff.missing_total }} chưa ghi nhận lại.</p>
+  <p class="sub">Mức rủi ro trong hai nhóm lần lượt là {{ diff.added_counts.security }} và {{ diff.missing_counts.security }}.</p>
+  {% if table.total %}
+    {{ filters(table, 'Tìm phát hiện', [('dast_state', 'Thay đổi', [('added', 'Xuất hiện thêm'), ('missing', 'Chưa ghi nhận lại')])]) }}
+    <div class="scan-table-wrap"><table class="scan-table">
+      <thead><tr><th>Thay đổi</th><th>Phát hiện</th><th>Mức độ</th><th>Quy tắc</th></tr></thead>
+      <tbody>{% for row in table.rows %}
+        <tr data-table-row><td>{{ 'Xuất hiện thêm' if row.state == 'added' else 'Chưa ghi nhận lại' }}</td><td>{{ row.finding.title }}</td><td>{{ row.finding.severity }}</td><td>{{ row.finding.rule_id or '—' }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {{ navigation(table) }}
+  {% endif %}
+</details>
+{% endmacro %}
+
+{% macro filters(table, label, options=[]) %}
+<form class="scan-toolbar scan-server-filter{% if table.name == 'active' %} ds-active-filter{% endif %}" method="get" action="{{ url_for('overview', project_id=project.id, _anchor=table.tab) }}">
+  <input type="hidden" name="scan_detail" value="{{ run.id }}">
+  <input type="hidden" name="dast_table" value="{{ table.name }}">
+  {% if table.back %}<input type="hidden" name="dast_family" value="{{ table.params.dast_family }}"><a href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, _anchor=table.tab, **table.back) }}">Tất cả nhóm</a>{% endif %}
+  {% if pair_panel and request.args.get('compare_to') %}<input type="hidden" name="compare_to" value="{{ pair_panel.selected }}">{% endif %}
+  <label>{{ label }} <input type="search" name="dast_q"{% if table.name == 'active' %} placeholder="Tìm URL…"{% endif %} value="{{ table.query }}" maxlength="160"></label>
+  {% for name, title, choices in options %}
+  <label>{{ title }}
+    <select name="{{ name }}">
+      <option value="all">Tất cả</option>
+      {% for value, text in choices %}<option value="{{ value }}"{% if table.params.get(name) == value %} selected{% endif %}>{{ text }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endfor %}
+  <button type="submit">Lọc</button>
+</form>
+{% endmacro %}
+
+{% macro navigation(table) %}
+  <div class="scan-pagination">
+    <span>{% if table.count %}Hiển thị {{ table.start }}–{{ table.end }} / {{ table.count }} mục{% else %}Không có kết quả phù hợp{% endif %}{% if table.count != table.total and table.name != 'urls' %} · {{ table.total }} mục đã lưu{% endif %}</span>
+    <div>
+      {% if table.previous %}<a href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, _anchor=table.tab, compare_to=request.args.get('compare_to') if pair_panel else none, **table.previous) }}">Trước</a>{% endif %}
+      {% if table.next %}<a href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, _anchor=table.tab, compare_to=request.args.get('compare_to') if pair_panel else none, **table.next) }}">Tiếp</a>{% endif %}
+    </div>
+  </div>
+{% endmacro %}
+
+{% macro shown(value) %}{{ value if value is defined and value is not none else '—' }}{% endmacro %}
+
+
+{% macro auth_comparison(pair, table) %}
+  {% if pair %}
+  <section class="scan-auth-comparison" data-dast-auth-comparison>
+    <h4>So sánh kết quả quét có và không đăng nhập</h4>
+    <div class="scan-table-wrap"><table class="scan-table">
+      <thead><tr><th>Dữ liệu</th><th>Lượt #{{ run.display_number }} · {{ run|dast_auth_label }}</th><th><a href="{{ url_for('overview', project_id=project.id, scan_detail=pair.other.id) }}">Lượt #{{ pair.other.display_number }} · {{ pair.other|dast_auth_label }}</a></th></tr></thead>
+      <tbody><tr><td>URL khám phá</td><td>{{ shown(pair.current_urls) }}</td><td>{{ shown(pair.other_urls) }}</td></tr>
+        <tr><td>Tổng phát hiện</td><td>{{ pair.current_findings }}</td><td>{{ pair.other_findings }}</td></tr></tbody>
+    </table></div>
+    <details class="scan-disclosure"{% if table.selected %} open{% endif %}>
+      <summary>Phản hồi theo phương thức và URL</summary>
+      <p>{{ pair.shared_findings }} nhóm phát hiện chung.</p>
+      {{ filters(table, 'Tìm phương thức hoặc URL') }}
+      <div class="scan-table-wrap"><table class="scan-table">
+        <thead><tr><th>Phương thức và URL</th><th>Lượt #{{ run.display_number }}</th><th>Lượt #{{ pair.other.display_number }}</th></tr></thead>
+        <tbody>{% for row in table.rows %}
+        <tr data-table-row><td class="scan-path">{{ row.method }} {{ row.url }}</td><td>{{ row.current|join(', ') or '—' }}</td><td>{{ row.other|join(', ') or '—' }}</td></tr>
+        {% endfor %}</tbody>
+      </table></div>
+      {{ navigation(table) }}
+    </details>
+  </section>
+  {% endif %}
+{% endmacro %}
+
+
+{% macro seed_table(seed, table) %}
+  {% if seed and table %}
+    <h4>{{ seed.get('total', 0) }} GET được chọn</h4>
+    {{ filters(table, 'Tìm đường dẫn hoặc nguồn', [('dast_state', 'Được chọn để quét', [
+      ('selected', 'Đã chọn'), ('eligible', 'Đủ điều kiện · chưa chọn'), ('ineligible', 'Chưa đủ điều kiện')])]) }}
+    <div class="scan-table-wrap"><table class="scan-table">
+      <thead><tr><th>Phương thức và URL</th><th>Nguồn</th><th>Được chọn để quét</th><th>Bằng chứng yêu cầu</th></tr></thead>
+      <tbody>{% for item in table.rows %}
+        <tr data-table-row>
+          <td class="scan-path">{{ item.get('method') or 'GET' }} {{ item.display_url }}
+            {% if item.origin_scope in ('target', 'extra') %}<div class="sub">{{ 'Backend' if item.origin_scope == 'extra' else 'Mục tiêu chính' }}</div>
+            {% elif item.kind == 'code_route_candidates' %}<div class="sub">Chưa xác định origin</div>{% endif %}
+          </td>
+          <td>
+            {{ item.source_labels|join(' · ') or '—' }}
+            {% if item.seen_numbers %}
+              <div class="sub">Lần đầu: #{{ item.seen_numbers[0] }}</div>
+              {% if item.seen_numbers|length > 1 %}<div class="sub">Ghi nhận lại: #{{ item.seen_numbers[1:]|join(', #') }}</div>{% endif %}
+            {% elif item.masked_path %}<div class="sub">Đường dẫn đã che</div>{% endif %}
+            {% if item.source_files %}<div class="sub">{{ item.source_files|join(', ') }}</div>{% elif item.file %}<div class="sub">{{ item.file }}</div>{% endif %}
+          </td>
+          <td>{{ {'selected': 'Đã chọn', 'eligible': 'Đủ điều kiện · chưa chọn', 'ineligible': 'Chưa đủ điều kiện'}[item.state] }}
+            {% if item.reason %}<div class="sub">{{ item.reason }}</div>{% endif %}
+          </td>
+          <td>{% if item.request_observed is sameas true %}Đã ghi nhận yêu cầu HTTP{% elif item.request_observed is sameas false %}Chưa ghi nhận yêu cầu HTTP{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {{ navigation(table) }}
+  {% endif %}
+{% endmacro %}
+
+
+{% set discovery = run.dast_discovery or {} %}
+{% set view = run.dast_discovery_view|default({}, true) %}
+{% set tables = run.dast_detail_tables|default({}) %}
+{% set selected_tab = run.dast_tab|default('urls') %}
+{% set progress = run.dast_route_progress|default(none) %}
+{% set urls = run.dast_baseline_progress|default(none) %}
+{% set request_data = discovery.get('requests') or {} %}
+{% set processing = discovery.get('url_processing') or {} %}
+{% set comparison = progress.comparison if progress else urls.comparison if urls else none %}
+{% set seed = discovery.get('scan_guidance', discovery.get('seed_guidance')) or {} %}
+{% set api_docs = seed.get('repository_api_documents') or {} %}
+{% set runtime_docs = discovery.get('openapi_sources') or [] %}
+{% set job = discovery.get('openapi_job') or {} %}
+
+    {% if selected_tab == 'urls' %}
+    {% if tables.urls and tables.urls.total %}
+      {% set table = tables.urls %}
+      {% if comparison %}<p class="sub">So với lượt {{ run.display_label_for(comparison.previous_run_id) }}{% if not comparison.same_context %} · ngữ cảnh khác hoặc chưa xác định{% endif %}.</p>{% endif %}
+      <div id="dast-url-comparison-table">
+        {{ filters(table, 'Tìm phương thức hoặc URL', [
+          ('dast_origin', 'Origin', view.origin_choices),
+          ('dast_method', 'Phương thức', view.method_choices),
+          ('dast_state', 'Ghi nhận', [('new', 'Ghi nhận mới'), ('shared', 'Ghi nhận lại')])
+        ]) }}
+        <div class="scan-table-wrap"><table class="scan-table">
+          <thead><tr><th>URL</th><th>Phương thức</th><th>Mã HTTP</th><th>Ghi nhận</th><th>Bằng chứng khám phá URL</th></tr></thead>
+          <tbody>
+          {% for row in table.rows %}
+            {% if row.family_count %}
+            <tr data-table-row>
+              <td class="scan-path">{{ row.url }}</td>
+              <td>{{ row.requests|map(attribute='method')|join(', ') or '—' }}</td>
+              <td>—</td><td>—</td>
+              <td><a href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, _anchor=table.tab, **row.family_link) }}">Xem {{ row.family_count }} URL</a></td>
+            </tr>
+            {% else %}
+            {% set route = row.progress %}
+            {% set state = route.comparison_group if route else '' %}
+            <tr data-table-row data-table-state="{{ state }}" data-table-comparison="{{ state }}" data-table-origin="{{ row.origin }}" data-table-methods="{{ row.requests|map(attribute='method')|join(' ') }}">
+              <td class="scan-path">{{ row.url }}{% if row.label_index %} <span class="sub">· URL {{ row.label_index }}</span>{% endif %}{% if not row.tree %}<div class="sub">Chỉ có request khám phá</div>{% endif %}</td>
+              <td>{% for req in row.requests %}<div><span class="scan-method">{{ req.method }}</span></div>{% else %}—{% endfor %}</td>
+              <td>{% for req in row.requests %}<div>{% if row.requests|length > 1 %}{{ req.method }}: {% endif %}{{ req.statuses|join(', ') if req.statuses else 'Chưa lưu' }}<div class="sub">{{ req.endpoint_label }}</div></div>{% else %}—<div class="sub">Chưa xác nhận endpoint</div>{% endfor %}</td>
+              <td>{% if state == 'new' %}Ghi nhận mới{% elif state == 'shared' %}Ghi nhận lại{% else %}—{% endif %}</td>
+              <td>
+                <details class="scan-url-evidence">
+                  <summary>{{ 'Site tree · HAR' if row.tree and row.requests else 'Site tree' if row.tree else 'HAR' }}</summary>
+                  {% if route %}
+                    <div><strong>Lượt ghi nhận</strong> {% for id in route.seen_run_ids %}{{ run.display_label_for(id) }}{% if not loop.last %}, {% endif %}{% endfor %}</div>
+                    {{ discovery_url_evidence(route) }}
+                  {% endif %}
+                  {% if row.members %}<ul>{% for member in row.members %}<li class="scan-path">{{ member }}</li>{% endfor %}</ul>{% endif %}
+                  {% if route %}
+                    <div><strong>Điều kiện Active</strong> · {{ 'Có thể dùng GET' if route.active_eligible else 'Chỉ dùng ở chế độ Chuyên sâu' if route.active_deep_only else 'Không dùng làm điểm bắt đầu' }}</div>
+                    <div class="sub">{{ route.active_seed_reason }}</div>
+                    {% for option in route.active_options if option.kind != 'seed' %}<div class="sub">{{ option.method }} · {{ option.label }} · {{ option.reason }}</div>{% endfor %}
+                    {% if route.finding_id %}<a href="{{ url_for('finding_detail', project_id=project.id, finding_id=route.finding_id) }}">Xem cảnh báo</a>{% endif %}
+                  {% else %}
+                    <div class="sub">Chưa có dữ liệu đối chiếu lịch sử và điều kiện Active.</div>
+                  {% endif %}
+                </details>
+              </td>
+            </tr>
+            {% endif %}
+          {% endfor %}
+          </tbody>
+        </table></div>
+        {{ navigation(table) }}
+      </div>
+      {% if discovery.get('truncated') or request_data.get('truncated') %}<p class="sub">Danh sách đã lưu chưa đầy đủ.</p>{% endif %}
+    {% else %}<p>Chưa có URL khám phá được lưu cho lượt này.</p>{% endif %}
+    {% if run.dast_comparison_available %}
+    <div class="scan-toolbar">
+      <a class="filter-chip" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, dast_table='comparison', _anchor='discovery-urls') }}">Đối chiếu ngữ cảnh xác thực</a>
+      <a class="filter-chip" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id, dast_table='changes', _anchor='discovery-urls') }}">Thay đổi phát hiện</a>
+    </div>
+    {% endif %}
+    {% if tables.comparison and tables.comparison.selected and not run.dast_auth_comparison %}<p class="sub">Chưa có lượt phù hợp để đối chiếu ngữ cảnh xác thực.</p>{% endif %}
+    {% if tables.changes and tables.changes.selected and not run.dast_finding_comparison %}<p class="sub">Chưa có lượt phù hợp để đối chiếu thay đổi phát hiện.</p>{% endif %}
+    {% if run.dast_auth_comparison and tables.comparison %}{{ auth_comparison(run.dast_auth_comparison, tables.comparison) }}{% endif %}
+    {% if run.dast_finding_comparison and tables.changes %}{{ finding_changes(run.dast_finding_comparison, tables.changes) }}{% endif %}
+    {% endif %}
+    {% if selected_tab == 'sources' %}
+    {% if api_docs.get('documents') or runtime_docs or discovery.get('openapi_import_attempted') or discovery.get('openapi_probe_status') %}
+    <h4>Tài liệu API</h4>
+    {% if api_docs.get('documents') %}
+    <p>Từ repository · {{ api_docs.get('documents_valid', 0) }} tệp hợp lệ · {{ api_docs.get('operation_count', 0) }} operation · {{ api_docs.get('endpoint_count', 0) }} endpoint duy nhất · {{ api_docs.get('duplicate_operations', 0) }} operation trùng.</p>
+    {% endif %}
+    {% if discovery.get('openapi_probe_status') == 'unsupported_version' %}
+      <p>Phiên bản {{ discovery.get('openapi_version') or 'chưa rõ' }} chưa được hỗ trợ.</p>
+    {% elif job.get('job_finished') %}
+      <p>Nhập tài liệu runtime · ZAP báo job đã kết thúc{% if job.get('reported_url_count') is not none %} · ZAP báo thêm {{ job.reported_url_count }} URL{% endif %}.</p>
+    {% elif discovery.get('openapi_import_attempted') %}
+      <p>Đã đưa bước nhập tài liệu runtime vào kế hoạch ZAP · chưa có xác nhận hoàn tất.</p>
+    {% elif runtime_docs %}<p>Chưa có xác nhận nhập tài liệu runtime.</p>{% endif %}
+    {% if tables.api and tables.api.total %}
+    {{ filters(tables.api, "Tìm tài liệu API") }}
+    <div class="scan-table-wrap"><table class="scan-table">
+      <thead><tr><th>Nguồn</th><th>Phiên bản</th><th>Trạng thái đọc</th><th>Operation</th><th>Endpoint</th><th>Trùng</th><th>Phương thức</th></tr></thead>
+      <tbody>
+      {% for doc in tables.api.rows %}
+        <tr>
+          <td class="scan-path">
+            {% if doc.get('file') %}{{ doc.file }}<div class="sub">{{ (doc.get('server_bases') or doc.get('server_states') or [])|join(', ') }}</div>
+            {% else %}{{ (doc.get('source_url') or doc.get('origin', ''))|safe_discovery_url }}<div class="sub">Runtime</div>{% endif %}
+          </td>
+          <td>{{ doc.get('version') or '—' }}</td>
+          <td>{% if doc.get('file') %}{{ 'Đã đọc' if doc.get('valid') else doc.get('reason', 'Không đọc được') }}{% else %}{{ {'candidate': 'Đã đọc và phân tích', 'invalid': 'Không đọc được'}.get(doc.get('status'), doc.get('status') or 'Chưa xác định') }}{% endif %}</td>
+          <td>{{ doc.get('operation_count', '—') }}</td><td>{{ doc.get('endpoint_count', '—') }}</td><td>{{ doc.get('duplicate_operations', '—') }}</td>
+          <td>{% for method, count in (doc.get('methods') or {})|dictsort %}{{ method }}: {{ count }}{% if not loop.last %} · {% endif %}{% else %}—{% endfor %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {{ navigation(tables.api) }}
+    {% endif %}
+    {% else %}<p>Chưa có tài liệu API được lưu cho lượt này.</p>{% endif %}
+    {{ seed_table(seed, tables.seed) }}
+    {% endif %}
+{% if selected_tab == 'active' %}
+  {% set evidence = run.dast_current_evidence %}
+  {% set table = tables.active %}
+  {% set states = {
+    'ZAP báo bước Active đã kết thúc bình thường': 'Đã kết thúc',
+    'ZAP báo bước Active đã kết thúc · có quy tắc hết thời gian': 'Có quy tắc hết thời gian',
+    'ZAP ghi nhận quy tắc bị bỏ qua do hết thời gian bước Active': 'Hết thời gian Active',
+    'Chưa đủ bằng chứng kết thúc bước Active': 'Chưa xác định',
+    'Bước Active đã kết thúc · chưa lưu lý do': 'Đã kết thúc',
+    'Chỉ khám phá · chưa kiểm thử chủ động vì không còn URL phù hợp': 'Chỉ khám phá · không có URL phù hợp',
+    'Chỉ khám phá · chưa kiểm thử chủ động theo kế hoạch đã lưu': 'Chỉ khám phá'
+  } %}
+  <dl class="ds-active-info">
+    <div><dt>Trạng thái Active</dt><dd>{{ states.get(evidence.state, evidence.state) }}{% if evidence.label and evidence.label not in states.get(evidence.state, evidence.state) %} · {{ evidence.label }}{% endif %}</dd></div>
+    <div><dt>Thời gian Active</dt><dd>{{ evidence.seconds ~ ' giây' if evidence.seconds is not none else '—' }}</dd></div>
+    <div><dt>Finding từ Active</dt><dd>{{ finding_count('active') }}</dd></div>
+  </dl>
+  {% if evidence.detail %}<p class="sub">{{ evidence.detail }}</p>{% endif %}
+  {% if tables.plan_summary %}<p class="sub">{{ tables.plan_summary }}</p>{% endif %}
+  {% if progress and progress.receipt_error == 'har_too_large' %}<p class="scan-notice">Tệp HAR vượt giới hạn đọc.</p>
+  {% elif progress and progress.incomplete and table.total %}<p class="scan-notice">Bằng chứng Active chưa đầy đủ.</p>{% endif %}
+  {% if table.total %}
+    {{ filters(table, 'Tìm phương thức hoặc URL', [('dast_state', 'Gửi yêu cầu Active', [
+        ('current', 'Đã gửi'), ('missing', 'Chưa có bằng chứng')])]) }}
+    <div class="scan-table-wrap">
+      <table class="scan-table ds-active-table">
+        <thead><tr><th>Phương thức</th><th>URL</th><th>Gửi yêu cầu Active</th><th>Mã HTTP</th><th>Chi tiết</th></tr></thead>
+        <tbody>
+        {% for row in table.rows %}
+          <tr data-table-row data-table-state="{{ row.state }}">
+            <td><span class="scan-method{% if row.method == 'POST' %} ds-post{% endif %}">{{ row.method }}</span></td>
+            <td class="scan-path">{{ row.url|safe_discovery_url }}{% if '{value}' in row.url and row.receipt_lines is defined %} <span class="sub">· {% if row.plan_line %}Kế hoạch {{ row.plan_line }}{% else %}Biên nhận {{ row.receipt_lines[0] }}{% endif %}</span>{% endif %}</td>
+            <td><span class="ds-origin ds-{{ row.state }}">{{ 'Đã gửi ngoài kế hoạch' if row.outside else 'Đã gửi' if row.state == 'current' else 'Chưa có bằng chứng' }}</span></td>
+            <td>{{ row.codes|sort|join(', ') or '—' }}</td>
+            <td>{% if row.state != 'missing' %}<details class="ds-toggle">
+              <summary aria-controls="ds-evidence-{{ loop.index }}">Xem</summary>
+            </details>{% else %}—{% endif %}</td>
+          </tr>
+          {% if row.state != 'missing' %}
+          <tr class="ds-evidence-row" id="ds-evidence-{{ loop.index }}">
+            <td colspan="5">
+              <div class="sub">Mức độ đầy đủ theo URL · {{ row.extent }}</div>
+              {% for part in row.variants %}
+              <dl class="ds-evidence">
+                <div><dt>Công cụ kiểm thử</dt><dd>OWASP ZAP{% if row.zap_version %} {{ row.zap_version }}{% endif %}</dd></div>
+                <div><dt>Lượt gửi yêu cầu Active</dt><dd>{{ '#' ~ row.sent_number if row.sent_number else '—' }}</dd></div>
+                <div><dt>Phản hồi HTTP Active</dt><dd>{{ part.codes|sort|join(', ') or '—' }}</dd></div>
+                <div class="ds-rules"><dt>Mã và tên quy tắc ZAP</dt><dd>
+                  {% for rule_id, name in part.rules %}<span>{{ rule_id }}{% if name %} · {{ name }}{% endif %}{% if part.responses.get(rule_id) %} · HTTP {{ part.responses[rule_id]|join(', ') }}{% endif %}</span>{% else %}—{% endfor %}
+                </dd></div>
+              </dl>
+              {% endfor %}
+            </td>
+          </tr>
+          {% endif %}
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ navigation(table) }}
+  {% else %}
+    <p class="scan-empty">Chưa có dữ liệu Active.</p>
+  {% endif %}
+{% endif %}

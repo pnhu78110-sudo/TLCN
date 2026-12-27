@@ -370,6 +370,7 @@ html { scroll-behavior: smooth; }
 @media (max-width: 700px) {
   .app { display: block; min-height: 100vh; }
   .workspace { grid-column: auto; }
+  .app:not(:has([data-dast-detail])) .workspace { margin-left: 58px; }
   .sidebar.sidebar-collapsible { display: flex; width: 252px; transform: translateX(0); }
   .sidebar-nav { top: 166px; bottom: 92px; left: 13px; width: 226px; }
   .app.sidebar-collapsed .sidebar.sidebar-collapsible { width: 252px; transform: translateX(-194px); }

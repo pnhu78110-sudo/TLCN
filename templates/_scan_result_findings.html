@@ -1,0 +1,46 @@
+{% set data = finding_table %}
+{% set filters = data.filters %}
+<section class="panel scan-section">
+  <form class="scan-toolbar scan-server-filter" method="get" action="{{ url_for('overview', project_id=project.id) }}">
+    <input type="hidden" name="scan_detail" value="{{ run.id }}">
+    <input type="hidden" name="result_tab" value="findings">
+    <label>Tìm kiếm<input type="search" name="finding_q" maxlength="160" value="{{ filters.get('finding_q','') }}" placeholder="Tên, quy tắc, đường dẫn"></label>
+    <label>Mức độ<select name="finding_severity">
+      {% for value in ['all','risk'] + data.severities|list %}
+        <option value="{{ value }}"{% if value == filters.finding_severity %} selected{% endif %}>{{ {'all':'Tất cả', 'risk':'Rủi ro bảo mật','unknown':'Chưa xác định'}.get(value, value|capitalize) }}</option>
+      {% endfor %}
+    </select></label>
+    {% if not dast %}
+      <label>Công cụ<select name="finding_tool"><option value="">Tất cả</option>
+        {% for tool in data.tools %}<option value="{{ tool }}"{% if tool == filters.get('finding_tool') %} selected{% endif %}>{{ 'OSV-Scanner' if tool == 'osv-scanner' else tool|capitalize }}</option>{% endfor %}
+      </select></label>
+    {% endif %}
+    <label>Trạng thái<select name="finding_status">
+      {% for value in ['all', 'open'] + data.statuses|list %}
+      <option value="{{ value }}"{% if value == filters.finding_status %} selected{% endif %}>{{ {'all':'Tất cả', 'open':'Cần xử lý'}.get(value, finding_status_label(value)) }}</option>
+      {% endfor %}
+    </select></label>
+    <button type="submit">Lọc</button>
+  </form>
+  <div class="scan-table-wrap">
+    <table class="scan-table">
+      <thead><tr><th>Mức độ</th><th>Finding</th>{% if not dast %}<th>Công cụ</th>{% endif %}<th>{{ 'URL đại diện' if dast else 'Vị trí' }}</th><th>Trạng thái</th></tr></thead>
+      <tbody>
+      {% for f in data.rows %}
+        <tr data-result-finding>
+          <td><span class="sev-pill {{ f.severity }}">{{ 'Chưa xác định' if f.severity == 'unknown' else f.severity|capitalize }}</span></td>
+          <td><a href="{{ url_for('finding_detail', project_id=project.id, finding_id=f.id) }}">{{ f.title }}</a></td>
+          {% if not dast %}<td>{{ 'OSV-Scanner' if f.tool == 'osv-scanner' else f.tool|capitalize }}</td>{% endif %}
+          <td class="scan-path">{% if dast %}{{ (f.file_path|safe_discovery_url if f.file_path else '') or '—' }}{% else %}{% if data.dependencies.get(f.id) %}{{ data.dependencies[f.id] }}<br>{% endif %}{{ f.file_path or '—' }}{% if f.line_number %}:{{ f.line_number }}{% endif %}{% endif %}</td>
+          <td>{{ finding_status_label(f.status) }}</td>
+        </tr>
+      {% else %}<tr><td colspan="{{ 4 if dast else 5 }}">Không có kết quả phù hợp.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <nav class="scan-pagination" aria-label="Trang finding">
+    <span>{{ data.total }} finding · Trang {{ data.page }}/{{ data.pages }}</span>
+    {% if data.page > 1 %}<a rel="prev" href="{{ result_url('findings', finding_page=data.page-1, **filters) }}">Trước</a>{% endif %}
+    {% if data.page < data.pages %}<a rel="next" href="{{ result_url('findings', finding_page=data.page+1, **filters) }}">Tiếp</a>{% endif %}
+  </nav>
+</section>

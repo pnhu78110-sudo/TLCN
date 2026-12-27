@@ -17,7 +17,7 @@
     <div class="actions"><a class="create" href="{{ url_for('create_project') }}">Tạo dự án</a><span class="user">{{ current_user.name }}</span><form method="POST" action="{{ url_for('logout') }}"><input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><button class="logout" type="submit">Đăng xuất</button></form></div>
   </header>
   <main class="main">
-    <div class="eyebrow">SENTRIAI · SECURITY WORKSPACE</div>
+    <div class="eyebrow">SENTRIAI · KHÔNG GIAN LÀM VIỆC</div>
     <h1 class="heading">Tổng quan</h1>
     <section class="stats" aria-label="Tổng quan rủi ro">
       <div class="stat"><strong>0</strong><span>Critical</span></div>

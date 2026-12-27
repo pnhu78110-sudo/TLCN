@@ -26,19 +26,16 @@ Bandit và Semgrep được cài bằng `requirements.txt`.
 Mở PowerShell trong thư mục dự án:
 
 ```powershell
-cd C:\Users\Admin\Downloads\TLCN\secpipe
-
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Tạo secret key cho phiên chạy hiện tại:
 
 ```powershell
-$env:FLASK_SECRET_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
-python app.py
+$env:FLASK_SECRET_KEY = .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+.\.venv\Scripts\python.exe app.py
 ```
 
 Mở trình duyệt tại <http://127.0.0.1:5000>.
@@ -59,6 +56,8 @@ SENTRIAI_MAX_REQUEST_BYTES=2097152
 ```
 
 Không đặt các biến này ở chế độ production nếu app còn chạy HTTP thuần trên `localhost`: cookie `Secure` sẽ không được trình duyệt gửi lại. DAST local/lab giữ `DAST_ALLOW_PRIVATE_TARGETS=1`; production chỉ nên cho quét target public đã được ủy quyền.
+
+Khi `SENTRIAI_ENV=production`, bộ giới hạn truy cập dùng tệp SQLite riêng bên cạnh database ứng dụng; các tiến trình trên cùng máy phải dùng chung tệp này. Khi database chính không phải SQLite, đặt `SENTRIAI_RATE_LIMIT_DB` tới tệp SQLite dùng chung trên máy. Cơ chế này chưa đồng bộ giữa nhiều máy chủ; triển khai nhiều máy cần một kho giới hạn dùng chung như Redis. Không đưa tệp giới hạn truy cập vào bản nộp.
 
 ### HTTPS production với Caddy
 
@@ -84,7 +83,9 @@ caddy run --config .\deployment\Caddyfile
 
 ## 2.1 Trợ lý Gemini AI (tùy chọn)
 
-SentriAI có thể dùng Gemini để giải thích một finding hoặc trò chuyện về các finding gần đây của **một project**. AI chỉ nhận metadata, snippet được giới hạn độ dài và lịch sử chat ngắn; không gửi toàn bộ repository.
+SentriAI có thể dùng Gemini để giải thích một finding hoặc trò chuyện về kết quả của **một project**. Owner chọn chính sách chia sẻ tại cấu hình dự án: tối thiểu (mặc định), chi tiết hoặc tắt Gemini.
+
+Chế độ tối thiểu gửi các mã scanner, mức độ và thông tin thuộc danh sách cho phép; tên gói chỉ được gửi khi quản trị viên cấu hình `SENTRIAI_AI_PUBLIC_PACKAGES`. Chế độ chi tiết cho phép xem lại, xóa hoặc che ngữ cảnh đã lọc trước khi xác nhận gửi. Preview tồn tại tối đa 10 phút và mỗi xác nhận chỉ dùng một lần. Bộ lọc không thể bảo đảm nhận diện mọi bí mật; chỉ dùng dữ liệu thử nghiệm hoặc dữ liệu đã được phép chia sẻ và kiểm tra nội dung trước khi gửi.
 
 1. Tạo API key tại [Google AI Studio](https://aistudio.google.com/app/apikey).
 2. Mở file `.env` (tạo từ `.env.example` nếu chưa có) và điền:
@@ -105,19 +106,23 @@ Owner hoặc Member mở **Trợ lý AI** ở menu project để chat, hoặc v�
 
 ## 3. Tài khoản demo
 
-Khi `app.db` chưa tồn tại, SentriAI tự tạo dữ liệu demo.
+Để chạy thử với một cơ sở dữ liệu SQLite riêng, đặt các biến sau trong cửa sổ PowerShell:
+
+```powershell
+$env:SENTRIAI_ENV = "development"
+$env:SENTRIAI_ENV = "development"
+$env:SECPIPE_SEED_DEMO = "1"
+$env:SECPIPE_DATABASE_URL = "sqlite:///demo.db"
+.\.venv\Scripts\python.exe app.py
+```
+
+SentriAI tạo dữ liệu minh họa khi cơ sở dữ liệu demo chưa có tài khoản, nhóm hoặc dự án. Các phát hiện được tạo sẵn để xem giao diện, không phải kết quả quét thực tế. Các tài khoản mẫu chỉ dùng cục bộ.
 
 | Vai trò | Email | Mật khẩu |
 |---|---|---|
 | Owner | `ddung@student.edu.vn` | `demo1234` |
+| Member | `member@example.test` | `demo1234` |
 | Viewer | `gvhd@school.edu.vn` | `demo1234` |
-
-Xoá `app.db` nếu muốn tạo lại hoàn toàn dữ liệu demo:
-
-```powershell
-Remove-Item -LiteralPath .\app.db
-python app.py
-```
 
 ## 4. Đăng ký và OTP email
 
@@ -135,7 +140,7 @@ Với Gmail, dùng **App Password**, không dùng mật khẩu Gmail thông thư
 
 ## 5. Quét SAST và SCA
 
-Project phải có `repo_url` GitHub hợp lệ. Với database demo mới, hãy đổi `repo_url` trong `seed_demo_data()` của `app.py` thành repository bạn sở hữu, sau đó xoá `app.db` để seed lại.
+Project phải có `repo_url` GitHub hợp lệ. Chọn kho mã nguồn được phép kiểm tra trong phần cấu hình dự án trước khi quét.
 
 Từ dashboard, Owner hoặc Member bấm **Quét ngay**. Lần quét được đưa vào background job nên trang trả về ngay; dashboard tự làm mới mỗi 5 giây, hiển thị `queued`/`running` và tiến độ từng tool. Pipeline sẽ:
 
@@ -180,13 +185,15 @@ Trong DAST Target URL, nhập ví dụ:
 http://localhost:5000
 ```
 
-SentriAI dùng **Baseline/passive scan** làm mặc định. Profile này phù hợp với Render/staging vì chỉ quan sát cấu hình và response.
+Baseline kiểm tra các tài nguyên công khai của ứng dụng, không sử dụng tài khoản kiểm thử và không thực hiện tấn công chủ động. Nên sử dụng trên môi trường kiểm thử.
+
+Nếu dự án cũ lưu Baseline có tài khoản, hãy lưu lại cấu hình công khai và kiểm tra điều kiện quét. Dữ liệu lịch sử vẫn được giữ nguyên. Chỉ Active hỗ trợ tài khoản kiểm thử.
 
 ### Active Scan (chỉ target được ủy quyền)
 
 Owner có thể chọn `Active · Authorized` trong khung DAST. Active Scan dùng ZAP Full Scan và Ajax Spider khi phù hợp, có thể gửi payload kiểm thử để phát hiện lỗi như XSS/SQLi nên có thể tìm thấy finding High trên ứng dụng lab như OWASP Juice Shop.
 
-Chỉ bật profile này khi bạn sở hữu target hoặc có ủy quyền rõ ràng. Giao diện và backend đều yêu cầu xác nhận riêng trước khi lưu. Ngân sách Active Scan được chọn theo profile Nhanh/Cân bằng/Chuyên sâu; thời gian tổng còn gồm khởi động ZAP, khám phá, xác thực và xuất báo cáo. Giữ Baseline cho target công khai/Render nếu chưa có quyền kiểm thử chủ động.
+Chỉ bật profile này khi bạn sở hữu target hoặc có ủy quyền rõ ràng. Giao diện và backend đều yêu cầu xác nhận riêng trước khi lưu. Bước Active có ba mức Nhanh (1 phút), Tiêu chuẩn (4 phút, mặc định) và Chuyên sâu (20 phút). Tổng thời gian còn gồm khởi động ZAP, khám phá, xác thực và xuất báo cáo. Giữ Baseline cho target công khai/Render nếu chưa có quyền kiểm thử chủ động.
 
 SentriAI mặc định dùng image ZAP đã ghim `ghcr.io/zaproxy/zaproxy:2.16.1`, thay vì tag `stable`, để môi trường demo ít thay đổi giữa các lần quét. Có thể chủ động đổi sang bản đã kiểm chứng hoặc digest bất biến qua biến môi trường `ZAP_DOCKER_IMAGE`; không nên đổi image ngay trong lúc đối chiếu kết quả demo.
 
@@ -209,7 +216,7 @@ Mở **Báo cáo** trong sidebar của một project để xem dữ liệu từ 
 - Finding theo Bandit, Semgrep, OSV-Scanner, ZAP;
 - Lịch sử tối đa 8 lượt quét có kết quả, tách rõ Code Scan, `DAST · BASELINE` và `DAST · ACTIVE`, số rủi ro nhóm và evidence thô từng lượt.
 
-Nút **Tải báo cáo PDF** tạo file PDF tiếng Việt trực tiếp. Nút **Tải .md** xuất Markdown để chỉnh sửa thêm trong VS Code. PDF dùng font Unicode mặc định của Windows; nếu deploy máy khác, cấu hình đường dẫn font qua `SECPIPE_PDF_FONT_PATH`. Báo cáo không thay thế penetration test thủ công.
+Bấm **Tải báo cáo** rồi chọn PDF, Markdown (.md) hoặc Word (.docx). PDF dùng font Unicode mặc định của Windows; nếu deploy máy khác, cấu hình đường dẫn font qua `SECPIPE_PDF_FONT_PATH`. Báo cáo không thay thế penetration test thủ công.
 
 ## 10. Lỗi thường gặp
 
@@ -223,6 +230,9 @@ Nút **Tải báo cáo PDF** tạo file PDF tiếng Việt trực tiếp. Nút *
 
 ## 11. Tài liệu dự án
 
-Kế hoạch 3 tháng, kiến trúc, backlog và yêu cầu chất lượng: [SECPIPE_PROJECT_CONTEXT.md](SECPIPE_PROJECT_CONTEXT.md).
-
 Hướng dẫn dành cho người dùng cuối, gồm thông tin cần chuẩn bị trước khi quét: [HUONG_DAN_SU_DUNG.md](HUONG_DAN_SU_DUNG.md).
+[Hướng dẫn triển khai HTTPS](deployment/README_HTTPS.md).
+
+## Kết quả quét và thời gian tác vụ
+
+Trong lịch sử, chọn một lượt để xem **Tổng quan**, **Finding** hoặc **Chi tiết kỹ thuật**. Ba mức Nhanh, Tiêu chuẩn và Chuyên sâu giới hạn riêng bước Active ở 1, 4 và 20 phút. Tổng thời gian còn gồm chuẩn bị, khám phá, dừng công cụ và lưu kết quả. Các giới hạn an toàn của công cụ vẫn áp dụng cho mọi lượt. Xem [hướng dẫn sử dụng](HUONG_DAN_SU_DUNG.md).

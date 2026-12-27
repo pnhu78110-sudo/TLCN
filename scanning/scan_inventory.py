@@ -4,6 +4,7 @@ import re
 from collections import Counter
 
 from services.ai_service import redact_sensitive_text
+from .code_scope import matching_exclusion, test_source_reason
 
 
 class ScannerFindings(list):
@@ -54,8 +55,8 @@ def _error_message(item, tool):
     return message[:500] + ("…" if len(message) > 500 else "")
 
 
-def scanner_evidence(tool, data, root):
-    scanned, errors, skipped, error_details = set(), set(), {}, {}
+def scanner_evidence(tool, data, root, *, all_packages=False):
+    scanned, errors, skipped, error_details, checked_sources = set(), set(), {}, {}, set()
 
     def record_error(path, item):
         if not path:
@@ -91,16 +92,24 @@ def scanner_evidence(tool, data, root):
                 path = _relative(location.get("path") or item.get("path"), root)
                 record_error(path, item)
     elif tool == "osv-scanner":
-        # OSV source absence does not prove a file was unscanned.
         for item in data.get("results", []):
             if isinstance(item, dict) and isinstance(item.get("source"), dict):
                 path = _relative(item["source"].get("path"), root)
-                if path: scanned.add(path)
+                packages = item.get("packages")
+                if not path or not isinstance(packages, list):
+                    continue
+                if all_packages and any(isinstance(pkg, dict) and isinstance(pkg.get("package"), dict)
+                                        and pkg["package"].get("name") and pkg["package"].get("version")
+                                        for pkg in packages):
+                    checked_sources.add(path)
+                if any(isinstance(pkg, dict) and (pkg.get("vulnerabilities") or pkg.get("groups"))
+                       for pkg in packages):
+                    scanned.add(path)
     return {"scanned": sorted(scanned), "errors": sorted(errors), "skipped": skipped,
-            "error_details": error_details}
+            "error_details": error_details, "checked_sources": sorted(checked_sources)}
 
 
-def initial_repository_count(root, max_files=50000):
+def initial_repository_count(root, max_files=None):
     """Count checkout files before scanners run, without entering .git or links."""
     count, errors, limited = 0, [], False
     for directory, names, filenames in os.walk(root, followlinks=False, onerror=errors.append):
@@ -108,7 +117,7 @@ def initial_repository_count(root, max_files=50000):
         for name in filenames:
             if os.path.islink(os.path.join(directory, name)):
                 continue
-            if count >= max_files:
+            if max_files is not None and count >= max_files:
                 limited = True
                 break
             count += 1
@@ -117,7 +126,7 @@ def initial_repository_count(root, max_files=50000):
     return {"total": count, "incomplete": limited or bool(errors), "walk_error_count": len(errors)}
 
 
-def build_inventory(root, tool_data, scope_targets, excludes, limit=3000, max_files=50000):
+def build_inventory(root, tool_data, scope_targets, excludes, limit=None, max_files=None, *, include_tests=None):
     """Walk checked-out files, not a claim of every git or excluded file.
 
     .git metadata and symlinks are omitted. A separate SAST scope summary
@@ -138,7 +147,7 @@ def build_inventory(root, tool_data, scope_targets, excludes, limit=3000, max_fi
             if os.path.islink(full):
                 continue
             total += 1
-            if total > max_files:
+            if max_files is not None and total > max_files:
                 truncated = True
                 break
             relative = _relative(full, root)
@@ -148,11 +157,20 @@ def build_inventory(root, tool_data, scope_targets, excludes, limit=3000, max_fi
             matched_dirs = [part for part in relative.split('/')[:-1] if part in default_dirs]
             exclusion = matched_dirs[0] if matched_dirs else None
             scope_group = "default_excluded" if exclusion else "eligible" if in_scope else "outside_scope"
+            scope_reason = None
+            if include_tests is not None and scope_group == "eligible":
+                matched_pattern = matching_exclusion(relative, excludes)
+                if matched_pattern:
+                    scope_group, scope_reason = "configured_excluded", f"Mẫu loại trừ · {matched_pattern}"
+                elif not include_tests and (scope_reason := test_source_reason(relative)):
+                    scope_group = "test_excluded"
             scope_counts[scope_group] += 1
             statuses, error_details = {}, {}
             for tool in ("bandit", "semgrep", "osv-scanner"):
                 evidence = tool_data.get(tool)
-                if not evidence:
+                if include_tests is not None and tool != "osv-scanner" and scope_group != "eligible":
+                    statuses[tool] = "ngoài phạm vi SAST đã chọn"
+                elif not evidence:
                     statuses[tool] = "chưa xác định (thiếu dữ liệu tool)"
                 elif evidence.get("not_applicable"):
                     # Do not mark a file unscanned when a tool is inapplicable.
@@ -170,14 +188,19 @@ def build_inventory(root, tool_data, scope_targets, excludes, limit=3000, max_fi
                     statuses[tool] = "ngoài phạm vi SAST đã chọn"
                 else:
                     statuses[tool] = "chưa xác định"
-            files.append({"path": relative, "status": statuses, "error_details": error_details,
-                          "sast_scope_group": scope_group, "sast_excluded_dir": exclusion})
+            row = {"path": relative, "status": statuses, "error_details": error_details,
+                   "sast_scope_group": scope_group, "sast_excluded_dir": exclusion}
+            if scope_reason:
+                row["sast_scope_reason"] = scope_reason
+            files.append(row)
         if truncated: break
     counts = {tool: dict(Counter(row["status"][tool] for row in files)) for tool in ("bandit", "semgrep", "osv-scanner")}
     tool_summaries = {
         tool: {
             "not_applicable": bool(evidence.get("not_applicable")),
             "reason": str(evidence.get("reason") or "")[:300],
+            **({"checked_sources": sorted(evidence.get("checked_sources", []))}
+               if tool == "osv-scanner" else {}),
         }
         for tool, evidence in tool_data.items()
     }
@@ -185,7 +208,17 @@ def build_inventory(root, tool_data, scope_targets, excludes, limit=3000, max_fi
                "outside_scope": scope_counts["outside_scope"], "eligible": scope_counts["eligible"],
                "walk_incomplete": truncated or bool(walk_errors), "walk_error_count": len(walk_errors),
                "default_excluded_dirs": sorted(default_dirs)}
-    return {"total": len(files), "files": files[:limit], "truncated": truncated or len(files) > limit or bool(walk_errors),
+    if include_tests is not None:
+        recorded = sum(any(row["status"][tool] == "tool ghi nhận file" for tool in ("bandit", "semgrep"))
+                       for row in files)
+        summary.update(
+            include_tests=include_tests,
+            sast_recorded=recorded,
+            excluded=len(files) - scope_counts["eligible"],
+            configured_excluded=scope_counts["configured_excluded"],
+            test_excluded=scope_counts["test_excluded"],
+        )
+    return {"total": len(files), "files": files[:limit], "truncated": truncated or (limit is not None and len(files) > limit) or bool(walk_errors),
             "sast_scope_summary": summary, "counts": counts, "excludes": excludes,
             "tool_summaries": tool_summaries,
             "scope": "file thực có trong bản clone; không gồm .git và symlink"}

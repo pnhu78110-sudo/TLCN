@@ -55,6 +55,9 @@ class EmailVerificationOTP(Base):
     used_at = Column(DateTime, nullable=True)
     attempts = Column(Integer, nullable=False, default=0)
     purpose = Column(String(30), nullable=False, default="verify_email")
+    registration_nonce_hash = Column(String(64), nullable=True, index=True)
+    pending_password_hash = Column(String(255), nullable=True)
+    pending_name = Column(String(100), nullable=True)
     created_at = Column(DateTime, default=utcnow)
 
     user = relationship("User")
@@ -119,6 +122,7 @@ class Project(Base):
     webhook_public_base_url = Column(String(500), nullable=True)
     # Relative Code Scan scope.
     code_scan_include_paths = Column(Text, nullable=False, default="")
+    code_scan_include_tests = Column(Integer, nullable=False, default=0, server_default="0")
     code_scan_exclude_paths = Column(Text, nullable=False,
                                      default="node_modules,dist,build,.git,coverage,.venv,venv")
     dast_target_url = Column(String(500), nullable=True)
@@ -135,11 +139,13 @@ class Project(Base):
     dast_web_discovery = Column(String(20), nullable=False, default="traditional")
     # Owner-selected DAST time/coverage preset.
     dast_scan_preset = Column(String(20), nullable=False, default="balanced")
-    # Project-level remediation targets.
+    # Legacy SLA fields are retained for existing databases.
     sla_critical_hours = Column(Integer, nullable=False, default=24)
     sla_high_hours = Column(Integer, nullable=False, default=168)
     sla_medium_hours = Column(Integer, nullable=False, default=720)
     block_release_severity = Column(String(20), nullable=False, default="critical")
+    ai_share_mode = Column(String(20), nullable=False, default="minimal")
+    ai_policy_revision = Column(Integer, nullable=False, default=1)
     # Encrypted opt-in credentials; legacy fields support migration.
     dast_auth_enabled = Column(Integer, nullable=False, default=0)
     # HTML form, JSON/JWT, or OAuth password flow.
@@ -218,8 +224,7 @@ class PendingCodeChange(Base):
     """A signed push awaiting a human decision about Code Scan scope.
 
     GitHub supplies file names only; no source, credentials or webhook payload
-    is retained.  A newer pending push supersedes the older one on the same
-    project so users never accidentally scan a stale commit.
+    is retained. Separate pushes remain available for review.
     """
     __tablename__ = "pending_code_changes"
 
@@ -252,7 +257,7 @@ class ScanRun(Base):
 
     id = Column(Integer, primary_key=True)
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
-    # Human-facing, project-local label. It is separate from the database ID.
+    # Legacy label kept for compatibility with existing databases.
     display_order = Column(Integer, nullable=True)
     # Isolates inventory after a repository change.
     repository_generation = Column(Integer, nullable=False, default=1, index=True)
@@ -263,6 +268,9 @@ class ScanRun(Base):
 
     # Incomplete runs never establish fixed findings.
     status = Column(String(20), nullable=False, default="queued")
+    task_limit_seconds = Column(Integer, nullable=True)
+    task_end_reason = Column(String(24), nullable=True)
+    task_timing_json = Column(Text, nullable=True)
     # Keep Code Scan and DAST comparison streams separate.
     scan_scope = Column(String(20), nullable=False, default="code", index=True)
     # Compare DAST only within the same profile.
@@ -281,6 +289,7 @@ class ScanRun(Base):
     # Full scans support project-wide comparisons; changed scans never do.
     scan_mode = Column(String(20), nullable=False, default="full", index=True)
     code_scan_include_paths = Column(Text, nullable=True)
+    code_scan_include_tests = Column(Integer, nullable=True)
     code_scan_exclude_paths = Column(Text, nullable=True)
     code_coverage_json = Column(Text, nullable=True)
     started_at = Column(DateTime, default=utcnow)
@@ -297,27 +306,39 @@ class ScanRun(Base):
     def __repr__(self):
         return f"<ScanRun id={self.id} project={self.project_id} trigger={self.trigger}>"
 
+    @classmethod
+    def project_display_numbers(cls, session, project_id, *, refresh=False):
+        """Number the entire project before applying view filters or pagination."""
+        key = ("project_scan_numbers", project_id)
+        transaction = session.get_transaction()
+        cached = session.info.get(key)
+        if not refresh and transaction is not None and cached and cached[0] is transaction:
+            return cached[1]
+        ordered = (session.query(cls.id).filter(cls.project_id == project_id)
+                   .order_by(cls.created_at.asc(), cls.id.asc()))
+        numbers = {run_id: number for number, (run_id,) in enumerate(ordered, start=1)}
+        session.info[key] = (session.get_transaction(), numbers)
+        return numbers
+
     @property
     def display_number(self):
-        """Project-local scan number for presentation, never the global PK.
-
-        ``id`` remains the immutable internal/database identifier used by URLs,
-        foreign keys and audit history.  The web layer assigns this ordinal from
-        the project's chronological scan history, so every new project starts
-        visibly at scan number 1.
-        """
+        """Project-local position of this run in the retained history."""
         session = object_session(self)
-        numbers = (session.info.get(("project_scan_numbers", self.project_id), {})
-                   if session is not None else {})
-        return (self.display_order or numbers.get(self.id)
-                or getattr(self, "_display_number", None) or self.id)
+        if session is None:
+            return getattr(self, "_display_number", None)
+        numbers = self.project_display_numbers(session, self.project_id)
+        if self.id is not None and self.id not in numbers:
+            numbers = self.project_display_numbers(session, self.project_id, refresh=True)
+        self._display_number = numbers.get(self.id)
+        return self._display_number
 
-    def display_number_for(self, scan_run_id):
-        """Format a related scan ID using this run's project-local mapping."""
+    def display_label_for(self, scan_run_id):
+        """Show a retained run's ordinal, or its ID when only evidence remains."""
         session = object_session(self)
-        numbers = (session.info.get(("project_scan_numbers", self.project_id), {})
-                   if session is not None else {})
-        return numbers.get(scan_run_id, scan_run_id)
+        numbers = self.project_display_numbers(session, self.project_id) if session is not None else {}
+        if scan_run_id in numbers:
+            return f"#{numbers[scan_run_id]}"
+        return f"ID {scan_run_id}" if scan_run_id is not None else "chưa xác định"
 
 
 class ScanToolRun(Base):
@@ -341,7 +362,7 @@ class Finding(Base):
     __tablename__ = "findings"
 
     id = Column(Integer, primary_key=True)
-    scan_run_id = Column(Integer, ForeignKey("scan_runs.id"), nullable=False)
+    scan_run_id = Column(Integer, ForeignKey("scan_runs.id"), nullable=False, index=True)
 
     # "bandit" | "semgrep" | "zap" | "osv-scanner"
     tool = Column(String(30), nullable=False)
@@ -375,7 +396,7 @@ class Finding(Base):
     # Carries human triage across matching occurrences.
     occurrence_state = Column(String(20), nullable=False, default="new")  # new | existing
     assignee_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
-    # Owner-set target for the current assignee. ``due_at`` remains the SLA deadline.
+    # Owner-set target for the current assignee; due_at is a legacy field.
     assignment_due_at = Column(DateTime, nullable=True, index=True)
     due_at = Column(DateTime, nullable=True, index=True)
 
@@ -403,6 +424,7 @@ class FindingStatusLog(Base):
     old_status = Column(String(20), nullable=True)
     new_status = Column(String(20), nullable=False)
     note = Column(Text, nullable=True)
+    verification_run_id = Column(Integer, ForeignKey("scan_runs.id", ondelete="SET NULL"), nullable=True)
 
     changed_at = Column(DateTime, default=utcnow)
 
@@ -467,6 +489,20 @@ class AIExplanationVersion(Base):
 
     finding = relationship("Finding", back_populates="ai_explanation_versions")
     requested_by = relationship("User")
+
+
+    reviews = relationship("AIResponseReview", cascade="all, delete-orphan")
+
+
+class AIResponseReview(Base):
+    """Project, finding and mode follow the immutable answer, never client fields."""
+    __tablename__ = "ai_response_reviews"
+    version_id = Column(Integer, ForeignKey("ai_explanation_versions.id", ondelete="CASCADE"), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    scores = Column(Text, nullable=False)
+    comment = Column(Text, nullable=False, default="")
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
 
 
 class Notification(Base):

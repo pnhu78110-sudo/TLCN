@@ -82,6 +82,28 @@ def normalized_scanner_severity(tool, raw):
     return None
 
 
+def is_scanner_diagnostic(finding):
+    """Classify scanner-origin alerts by documented tool and rule identifier."""
+    if (str(getattr(finding, "tool", "") or "").lower() != "zap"
+            or str(getattr(finding, "rule_id", "") or "").strip() != "10116"):
+        return False
+    try:
+        raw = json.loads(getattr(finding, "raw_output", None) or "{}")
+    except (TypeError, ValueError):
+        return False
+    alert = raw.get("alert") if isinstance(raw, dict) else None
+    if not isinstance(alert, dict):
+        return False
+    raw_id = alert.get("pluginid", alert.get("pluginId"))
+    return raw_id is None or str(raw_id).strip() == "10116"
+
+
+def unverified_target_finding_count(findings):
+    return sum(1 for item in findings
+               if not is_scanner_diagnostic(item)
+               and not scanner_evidence_state(item)["severity_consistent"])
+
+
 def scanner_evidence_state(finding, raw=None):
     """Check stored severity against its persisted scanner JSON evidence.
 
@@ -269,7 +291,8 @@ def finding_admission_evidence(finding, *, current_repository_generation=None,
         "Mức lưu không khớp raw output"
     )
     return {
-        "accepted": bool(state["severity_consistent"] and identity_present and in_current_scope),
+        "accepted": bool(state["severity_consistent"] and identity_present and in_current_scope
+                         and not is_scanner_diagnostic(finding)),
         "raw": {
             "passed": state["source_present"],
             "storage": (

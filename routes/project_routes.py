@@ -1,7 +1,6 @@
 """Project creation and settings routes."""
 
 import secrets
-from datetime import datetime, timedelta, timezone
 
 from flask import abort, flash, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
@@ -11,44 +10,17 @@ from models import (
     AIUsageEvent,
     AuditLog,
     DastEndpointInventory,
-    Finding,
     Notification,
+    PendingCodeChange,
     Project,
     ScanRun,
     Team,
     TeamMember,
 )
 from core.secrets_store import encrypt_secret
-
-
-def _refresh_open_finding_sla_deadlines(session, project: Project) -> int:
-    """Apply the project's current SLA policy to unresolved findings."""
-    hours_by_severity = {
-        "critical": project.sla_critical_hours,
-        "high": project.sla_high_hours,
-        "medium": project.sla_medium_hours,
-    }
-    updated = 0
-    findings = (session.query(Finding).join(ScanRun)
-                .filter(
-                    ScanRun.project_id == project.id,
-                    Finding.status.notin_(("fixed", "ignored")),
-                ).all())
-    for finding in findings:
-        hours = hours_by_severity.get(finding.severity)
-        if not hours:
-            continue
-        detected_at = finding.created_at or datetime.now(timezone.utc)
-        if detected_at.tzinfo is None:
-            detected_at = detected_at.replace(tzinfo=timezone.utc)
-        due_at = detected_at + timedelta(hours=hours)
-        previous_due = finding.due_at
-        if previous_due and previous_due.tzinfo is None:
-            previous_due = previous_due.replace(tzinfo=timezone.utc)
-        if previous_due != due_at:
-            finding.due_at = due_at
-            updated += 1
-    return updated
+from services.ai_policy import MODES
+from services.ai_preview_store import ai_policy_lock
+from repository.repository_policy import RepositoryUrlError, normalize_repository_url, validate_project_name
 
 
 def register_project_routes(
@@ -77,11 +49,19 @@ def register_project_routes(
             db_session.commit()
             owned_teams = [personal_team]
         if request.method == "POST":
-            name = request.form.get("name", "").strip()
-            repo_url = request.form.get("repo_url", "").strip()
+            name = request.form.get("name", "")
+            repo_url = request.form.get("repo_url", "")
             team_name = request.form.get("team_name", "").strip()
             team = next((item for item in owned_teams if item.name.casefold() == team_name.casefold()), None)
-            if not name or not repo_url.startswith(("https://", "git@")) or not team_name:
+            validation_error = None
+            try:
+                name = validate_project_name(name)
+                repo_url = normalize_repository_url(repo_url)
+            except (ValueError, RepositoryUrlError) as error:
+                validation_error = str(error)
+            if validation_error:
+                flash(validation_error, "error")
+            elif not team_name:
                 flash("Hãy nhập tên project, Git repository URL hợp lệ và tên team.", "error")
             else:
                 if not team:
@@ -120,23 +100,28 @@ def register_project_routes(
         db_session = session_factory()
         project = db_session.get(Project, project_id)
         if request.method == "POST":
-            name = request.form.get("name", "").strip()
-            repo_url = request.form.get("repo_url", "").strip()
-            try:
-                critical_hours = int(request.form.get("sla_critical_hours", project.sla_critical_hours))
-                high_hours = int(request.form.get("sla_high_hours", project.sla_high_hours))
-                medium_hours = int(request.form.get("sla_medium_hours", project.sla_medium_hours))
-            except (TypeError, ValueError):
-                critical_hours = high_hours = medium_hours = 0
-            block_severity = request.form.get("block_release_severity", "critical")
+            name = request.form.get("name", "")
+            repo_url = request.form.get("repo_url", "")
+            block_severity = request.form.get("block_release_severity", project.block_release_severity or "critical")
+            ai_share_mode = request.form.get("ai_share_mode", project.ai_share_mode or "minimal")
             github_token = request.form.get("github_token", "").strip()
             webhook_public_base_url = request.form.get("webhook_public_base_url", "")
             code_scan_include_paths = request.form.get("code_scan_include_paths", "").strip()
             code_scan_exclude_paths = request.form.get("code_scan_exclude_paths", "").strip()
-            if not name or not repo_url.startswith(("https://", "git@")):
+            validation_error = None
+            try:
+                name = validate_project_name(name)
+                repo_url = normalize_repository_url(repo_url)
+            except (ValueError, RepositoryUrlError) as error:
+                validation_error = str(error)
+            if validation_error:
+                flash(validation_error, "error")
+            elif not name or not repo_url:
                 flash("Tên project và Git repository URL là bắt buộc.", "error")
-            elif min(critical_hours, high_hours, medium_hours) < 1 or block_severity not in {"critical", "high", "medium", "off"}:
-                flash("SLA phải là số giờ dương và mức cảnh báo dashboard phải hợp lệ.", "error")
+            elif block_severity not in {"critical", "high", "medium", "off"}:
+                flash("Mức cảnh báo dashboard không hợp lệ.", "error")
+            elif ai_share_mode not in MODES:
+                flash("Chế độ chia sẻ AI không hợp lệ.", "error")
             elif len(code_scan_include_paths) > 1000 or len(code_scan_exclude_paths) > 1000:
                 flash("Phạm vi Code Scan tối đa 1000 ký tự cho mỗi ô.", "error")
             elif any(
@@ -165,32 +150,34 @@ def register_project_routes(
                     db_session.query(DastEndpointInventory).filter_by(project_id=project.id).delete(
                         synchronize_session=False
                     )
-                project.sla_critical_hours = critical_hours
-                project.sla_high_hours = high_hours
-                project.sla_medium_hours = medium_hours
+                    db_session.query(PendingCodeChange).filter(
+                        PendingCodeChange.project_id == project.id,
+                        PendingCodeChange.status.in_(["pending", "failed"]),
+                    ).update(
+                        {PendingCodeChange.status: "superseded"}, synchronize_session=False
+                    )
                 project.block_release_severity = block_severity
                 project.code_scan_include_paths = code_scan_include_paths
                 project.code_scan_exclude_paths = code_scan_exclude_paths
+                if "code_scan_include_tests" in request.form:
+                    project.code_scan_include_tests = int("1" in request.form.getlist("code_scan_include_tests"))
                 project.webhook_public_base_url = webhook_public_base_url or None
                 if github_token:
                     project.github_token_enc = encrypt_secret(github_token)
                 project.webhook_enabled = 1 if request.form.get("webhook_enabled") == "1" else 0
-                refreshed_deadlines = _refresh_open_finding_sla_deadlines(db_session, project)
                 write_audit_log(
                     db_session, "project.settings_changed", team_id=project.team_id,
                     project_id=project.id,
                     details=("Repository URL updated; endpoint inventory reset" if repository_changed
-                             else "Project settings updated")
-                    + f"; SLA deadlines refreshed for {refreshed_deadlines} unresolved findings",
+                             else "Project settings updated"),
                 )
-                db_session.commit()
-                if refreshed_deadlines:
-                    flash(
-                        f"Đã lưu cấu hình và cập nhật hạn SLA cho {refreshed_deadlines} finding chưa xử lý.",
-                        "success",
-                    )
-                else:
-                    flash("Đã lưu cấu hình project.", "success")
+                with ai_policy_lock:
+                    db_session.refresh(project, attribute_names=["ai_share_mode", "ai_policy_revision"])
+                    if project.ai_share_mode != ai_share_mode:
+                        project.ai_share_mode = ai_share_mode
+                        project.ai_policy_revision = int(project.ai_policy_revision or 1) + 1
+                    db_session.commit()
+                flash("Đã lưu cấu hình project.", "success")
                 return redirect(url_for("overview", project_id=project.id))
         return render_template(
             "project_form.html", project=project, teams=[], is_new=False,

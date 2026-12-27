@@ -8,9 +8,10 @@ configuration.
 from __future__ import annotations
 
 from .dast_config import zap_docker_image
+from .dast_execution_policy import auth_issue
 from .dast_preflight import probe_openapi_spec
 from .dast_runtime import docker_runtime_status, zap_image_status
-from scanning.pipeline import ScannerError, run_dast_preflight
+from scanning.pipeline import DastUrlValidationError, ScannerError, run_dast_preflight
 
 
 def _item(key: str, state: str, label: str, message: str, http_status=None) -> dict:
@@ -65,16 +66,30 @@ def _target_result(check: dict) -> dict:
 def _auth_result(preflight: dict, configured: bool) -> dict:
     if not configured:
         return _item("auth", "passed", "Không dùng test account", "DAST sẽ chạy như khách chưa đăng nhập.")
-    if preflight.get("auth_status") == "preflight_verified":
-        return _item("auth", "passed", "Đăng nhập đã xác minh", "URL GET bảo vệ đã được kiểm tra trước và sau đăng nhập.")
     diagnostic = preflight.get("auth_diagnostic")
     reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else ""
+    if reason in {"docker_runner_failed", "docker_start_failed"}:
+        return _item("auth", "failed", "Docker không chạy được bước xác minh", "Chưa có kết quả xác minh phiên đăng nhập.")
+    if reason == "anonymous_check_not_protected":
+        status = preflight.get("checks", {}).get("auth_check", {}).get("http_status")
+        return _item("auth", "failed", "URL kiểm tra phiên là trang công khai",
+                     "Trang trả 2xx khi chưa đăng nhập. Nội dung thay đổi chưa đủ để xác minh phiên. "
+                     "Hãy chọn trang chỉ đọc yêu cầu đăng nhập.", status)
+    if reason in {"anonymous_check_unexpected", "anonymous_check_unreachable", "anonymous_host_restricted"}:
+        return _item("auth", "failed", "Chưa kiểm tra được URL xác minh phiên", {
+            "anonymous_check_unexpected": "Trang cần trả 401, 403 hoặc chuyển về trang đăng nhập khi truy cập ẩn danh.",
+            "anonymous_check_unreachable": "Không nhận được phản hồi từ URL kiểm tra phiên.",
+            "anonymous_host_restricted": "Ứng dụng từ chối tên máy chủ. Phản hồi này chưa chứng minh trang yêu cầu đăng nhập.",
+        }[reason])
+    if preflight.get("auth_status") == "preflight_verified" and reason in ("", "verified", None):
+        return _item("auth", "passed", "Đăng nhập đã xác minh", "URL GET bảo vệ đã được kiểm tra trước và sau đăng nhập.")
     messages = {
-        "anonymous_check_not_protected": "URL GET kiểm tra trả 2xx khi chưa đăng nhập; hãy chọn endpoint thật sự yêu cầu đăng nhập.",
-        "anonymous_check_unreachable": "Không kết nối được URL GET kiểm tra từ Docker/ZAP.",
-        "anonymous_check_unexpected": "URL GET kiểm tra phải trả 401/403 hoặc chuyển về login trước đăng nhập.",
         "target_or_login_unreachable": "Không kết nối được Target hoặc Login URL từ Docker/ZAP.",
-        "authenticated_http_status": "Đăng nhập không cho URL GET kiểm tra trả 200; kiểm tra tài khoản test, field, login URL và session/token.",
+        "authenticated_http_status": "Sau bước đăng nhập, trang kiểm tra chưa trả HTTP 200. Chưa xác nhận được phiên còn hiệu lực.",
+        "verify_request_failed": "Không nhận được phản hồi khi kiểm tra phiên sau đăng nhập.",
+        "verification_unavailable": "Chưa có đủ bằng chứng xác thực từ lần kiểm tra này.",
+        "verify_result_unavailable": "Công cụ không trả về bằng chứng xác minh phiên.",
+        "zap_plan_failed": "ZAP chưa hoàn tất bước kiểm tra phiên.",
         "zap_timeout": "Hết thời gian khi kiểm tra đăng nhập; kiểm tra lại ứng dụng và cấu hình đăng nhập.",
         "verification_setup_failed": "Không chuẩn bị được cấu hình kiểm tra đăng nhập; xem lại Login URL và mode xác thực.",
     }
@@ -84,13 +99,17 @@ def _auth_result(preflight: dict, configured: bool) -> dict:
 
 
 def check_dast_readiness(target_url: str, *, extra_origin: str | None = None,
-                         api_definition_url: str | None = None, auth: dict | None = None) -> dict:
+                         api_definition_url: str | None = None, auth: dict | None = None,
+                         profile: str | None = None) -> dict:
     """Perform a bounded, non-scanning readiness check.
 
     ``auth`` is used only in-memory for the existing preflight verification;
     neither credentials nor headers are returned in this result.
     """
     items: list[dict] = []
+    issue = auth_issue(profile, auth, extra_origin, target_url)
+    if issue:
+        return {"ready": False, "items": [_item("auth", "failed", issue[1], issue[2])]}
     runtime = docker_runtime_status(force=True, timeout=12)
     items.append(_item("docker", "passed" if runtime["state"] == "ready" else "failed",
                        runtime["label"], runtime["message"]))
@@ -106,13 +125,16 @@ def check_dast_readiness(target_url: str, *, extra_origin: str | None = None,
     try:
         preflight = run_dast_preflight(
             target_url, api_definition_url=api_definition_url,
-            auth=auth, extra_origin=extra_origin,
+            auth=auth, extra_origin=extra_origin, profile=profile,
         )
-    except ScannerError as error:
-        detail = str(error).replace("\n", " ").strip()[:320]
+    except DastUrlValidationError:
+        items.append(_item("configuration", "failed", "URL cấu hình DAST không hợp lệ",
+                           "Kiểm tra phạm vi của địa chỉ đích, URL đăng nhập và URL xác minh phiên."))
+        return {"ready": False, "items": items}
+    except ScannerError:
         items.append(_item(
-            "target", "failed", "Không thể kiểm tra target từ Docker",
-            "Kiểm tra Target, ứng dụng và mạng Docker. " + (detail or ""),
+            "target", "failed", "Chưa hoàn tất kiểm tra điều kiện quét",
+            "Chưa có đủ dữ liệu để xác định trạng thái kết nối và xác thực.",
         ))
         return {"ready": False, "items": items}
 

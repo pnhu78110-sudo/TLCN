@@ -1,8 +1,14 @@
 """Conservative route *candidates*, never execute project code or send requests."""
 import ast
+import ipaddress
+import json
 import os
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+import yaml
+
+from dast.dast_execution_policy import is_read_only_verify_url
 
 METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
 _EXCLUDE = {"node_modules", ".git", ".venv", "venv", "dist", "build", "coverage", "vendor"}
@@ -15,6 +21,24 @@ _VERIFY_PATH_RANK = {
 }
 _AUTH_UNSAFE_PATH = re.compile(r"(?:^|/)(?:login|log-in|signin|sign-in|logout|signout|"
                                r"register|signup|sign-up|reset|forgot|verify)(?:/|$)", re.I)
+_API_DOCUMENT_SUFFIXES = (".json", ".yaml", ".yml")
+_MAX_API_DOCUMENT_BYTES = 5 * 1024 * 1024
+_API_DOCUMENT_EXCLUDE = {"package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+                         "composer.json", "manifest.json"}
+_API_METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
+_ENCODED_PATH_SEPARATOR = re.compile(r"%(?:2f|5c|00|25)", re.I)
+
+
+class _OpenAPISafeLoader(yaml.SafeLoader):
+    """Reject aliases as well as custom YAML tags in repository documents."""
+
+    def compose_node(self, parent, index):
+        self.node_count = getattr(self, "node_count", 0) + 1
+        if self.node_count > 100000:
+            raise yaml.YAMLError("Document too complex")
+        if self.check_event(yaml.AliasEvent):
+            raise yaml.YAMLError("YAML aliases are not accepted")
+        return super().compose_node(parent, index)
 
 
 def _verify_path_rank(path):
@@ -37,6 +61,137 @@ def _verify_path_rank(path):
 
 def _join(*parts):
     return "/" + "/".join(p.strip("/") for p in parts if p and p.strip("/"))
+
+
+def _safe_openapi_server_bases(value):
+    """Return explicit absolute HTTP server bases without credentials or queries."""
+    if not isinstance(value, list):
+        return []
+    bases = []
+    for item in value:
+        raw = item.get("url") if isinstance(item, dict) else None
+        if not isinstance(raw, str) or not raw or "{" in raw or "}" in raw:
+            continue
+        try:
+            parts = urlsplit(raw)
+            port = parts.port
+        except ValueError:
+            continue
+        if (parts.scheme.lower() not in {"http", "https"} or not parts.hostname or
+                parts.username or parts.password or parts.query or parts.fragment or
+                (port is not None and not 1 <= port <= 65535)):
+            continue
+        path = re.sub(r"/{2,}", "/", parts.path or "").rstrip("/")
+        if (_ENCODED_PATH_SEPARATOR.search(path) or re.search(r"%(?![0-9a-f]{2})", path, re.I) or
+                any(segment in {".", ".."} for segment in unquote(path).split("/"))):
+            continue
+        hostname = parts.hostname.lower()
+        try:
+            ipaddress.IPv6Address(hostname)
+            hostname = f"[{hostname}]"
+        except ipaddress.AddressValueError:
+            pass
+        netloc = hostname
+        if port is not None:
+            netloc += f":{port}"
+        base = urlunsplit((parts.scheme.lower(), netloc, path, "", ""))
+        if base not in bases:
+            bases.append(base)
+    return bases
+
+
+def _safe_openapi_path(path):
+    if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or
+            "?" in path or "#" in path or "\\" in path or
+            any(ord(char) < 32 for char in path)):
+        return False
+    if _ENCODED_PATH_SEPARATOR.search(path) or re.search(r"%(?![0-9a-f]{2})", path, re.I):
+        return False
+    decoded = unquote(path)
+    return not any(segment in {".", ".."} for segment in decoded.split("/"))
+
+
+def _openapi_server_bases(document, path_item, operation):
+    """Resolve only explicit server declarations; relative URLs remain unknown."""
+    for owner in (operation, path_item, document):
+        servers = owner.get("servers") if isinstance(owner, dict) else None
+        if isinstance(servers, list):
+            return _safe_openapi_server_bases(servers)
+    if document.get("swagger") == "2.0":
+        host = document.get("host")
+        schemes = document.get("schemes")
+        base_path = document.get("basePath") or ""
+        valid_host = False
+        if isinstance(host, str) and host and not re.search(r"[/?#{}@]", host):
+            try:
+                authority = urlsplit("//" + host)
+                _ = authority.port
+                valid_host = bool(authority.hostname and not authority.username and
+                                  not authority.password and not authority.path and
+                                  not authority.query and not authority.fragment)
+            except ValueError:
+                valid_host = False
+        if (valid_host and isinstance(schemes, list) and schemes and
+                all(scheme in {"http", "https"} for scheme in schemes) and
+                isinstance(base_path, str) and (not base_path or _safe_openapi_path(base_path))):
+            return _safe_openapi_server_bases([
+                {"url": f"{scheme}://{host}{base_path}"} for scheme in schemes
+            ])
+    return []
+
+
+def _openapi_server_state(document, path_item, operation):
+    """Describe why a spec server cannot be mapped to an authorized origin."""
+    for owner in (operation, path_item, document):
+        servers = owner.get("servers") if isinstance(owner, dict) else None
+        if isinstance(servers, list):
+            if _safe_openapi_server_bases(servers):
+                return "absolute"
+            if servers:
+                return "relative_or_invalid"
+    if document.get("swagger") == "2.0":
+        if document.get("host") and document.get("schemes"):
+            return "absolute" if _openapi_server_bases(document, path_item, operation) else "relative_or_invalid"
+        if document.get("host"):
+            return "relative_or_invalid"
+    return "missing"
+
+
+def _load_openapi_document(relative, content):
+    """Parse and validate an OpenAPI/Swagger document without resolving refs."""
+    suffix = os.path.splitext(relative)[1].lower()
+    try:
+        document = json.loads(content.lstrip("\ufeff")) if suffix == ".json" else yaml.load(
+            content.lstrip("\ufeff"), Loader=_OpenAPISafeLoader)
+    except Exception as error:
+        return None, f"Không đọc được JSON/YAML: {type(error).__name__}."
+    if not isinstance(document, dict):
+        return None, "Tài liệu không có object gốc."
+    version = document.get("openapi")
+    swagger = document.get("swagger")
+    if not ((isinstance(version, str) and re.fullmatch(r"3\.\d+(?:\.\d+)?", version)) or
+            swagger == "2.0"):
+        return None, "Không có phiên bản OpenAPI 3.x hoặc Swagger 2.0 hợp lệ."
+    if not isinstance(document.get("paths"), dict):
+        return None, "Thiếu object paths."
+    return document, None
+
+
+def _openapi_operations(document):
+    operations = []
+    for path, path_item in document.get("paths", {}).items():
+        if not _safe_openapi_path(path) or not isinstance(path_item, dict):
+            continue
+        for method, operation in path_item.items():
+            method = str(method).lower()
+            if method not in _API_METHODS or not isinstance(operation, dict):
+                continue
+            operations.append({
+                "method": method.upper(), "path": path,
+                "server_bases": _openapi_server_bases(document, path_item, operation),
+                "server_state": _openapi_server_state(document, path_item, operation),
+            })
+    return operations
 
 
 def _next_dynamic_segment(segment):
@@ -369,14 +524,15 @@ def suggest_auth_urls(target, catalog):
          and _LOGIN_PATH.search(route["path"])),
         key=lambda route: (0 if route.get("method") == "GET" else 1,
                            route["path"].count("/"), route["path"])))
-    protected = [route for route in static if route.get("method") == "GET" and
-                 route.get("auth_required") and not _AUTH_UNSAFE_PATH.search(route["path"])]
-    named = [route for route in static if route.get("method") == "GET" and
-             _verify_path_rank(route["path"]) is not None and
-             not _AUTH_UNSAFE_PATH.search(route["path"])]
+    candidates = [
+        route for route in static
+        if route.get("method") == "GET" and not _AUTH_UNSAFE_PATH.search(route["path"])
+        and (route.get("auth_required") or _verify_path_rank(route["path"]) is not None)
+        and is_read_only_verify_url(_catalog_url(target, route["path"]))
+    ]
     # A route visibly protected in source is a stronger candidate than a public
     # route merely named /dashboard. Preflight still proves it at runtime.
-    verify = unique_routes(sorted(protected + named,
+    verify = unique_routes(sorted(candidates,
                                   key=lambda route: (not route.get("auth_required"),
                                                      (_verify_path_rank(route["path"])
                                                       if _verify_path_rank(route["path"]) is not None else 99),
@@ -392,39 +548,128 @@ def suggest_auth_urls(target, catalog):
     }
 
 
-def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16 * 1024 * 1024):
-    sources, prefixes, seen, truncated = [], set(), 0, False
+def collect_route_candidates(root, max_files=None, max_routes=None, max_bytes=None):
+    sources, prefixes, seen, truncated, read_errors = [], set(), 0, False, False
     bytes_read = 0
-    for directory, names, files in os.walk(root, followlinks=False):
+    walk_errors = []
+    api_documents, api_routes, api_route_index = [], [], {}
+    api_operation_count = 0
+    for directory, names, files in os.walk(root, followlinks=False, onerror=walk_errors.append):
         names[:] = sorted(n for n in names if n not in _EXCLUDE and not os.path.islink(os.path.join(directory, n)))
         for name in sorted(files):
-            if not name.endswith(_SOURCE_SUFFIXES) or name.endswith((".d.ts", ".min.js")):
+            is_source = name.endswith(_SOURCE_SUFFIXES) and not name.endswith((".d.ts", ".min.js"))
+            is_api_document = (name.lower() not in _API_DOCUMENT_EXCLUDE and
+                               name.lower().endswith(_API_DOCUMENT_SUFFIXES))
+            if not is_source and not is_api_document:
                 continue
             path = os.path.join(directory, name)
             if os.path.islink(path): continue
-            seen += 1
-            if seen > max_files:
-                truncated = True
-                break
+            relative = os.path.relpath(path, root).replace("\\", "/")
+            text = None
             try:
                 size = os.path.getsize(path)
-                if size > 1024 * 1024: continue
-                if bytes_read + size > max_bytes:
-                    truncated = True
-                    break
-                with open(path, encoding="utf-8") as stream: text = stream.read()
-                bytes_read += size
+                if is_api_document and size > _MAX_API_DOCUMENT_BYTES:
+                    named_candidate = bool(re.search(r"(?:openapi|swagger)", os.path.basename(relative), re.I))
+                    marker_candidate = False
+                    try:
+                        with open(path, "rb") as stream:
+                            marker_candidate = bool(re.search(
+                                rb"(?im)^\s*(?:[\"']?(?:openapi|swagger)[\"']?)\s*:",
+                                stream.read(64 * 1024),
+                            ))
+                    except OSError:
+                        pass
+                    if named_candidate or marker_candidate:
+                        api_documents.append({
+                            "file": relative, "valid": False,
+                            "reason": "Tệp vượt giới hạn đọc 5 MiB.",
+                            "endpoint_count": 0, "methods": {},
+                        })
+                    continue
+                if is_source:
+                    seen += 1
+                    if max_files is not None and seen > max_files:
+                        truncated = True
+                        break
+                    if max_bytes is not None and bytes_read + size > max_bytes:
+                        truncated = True
+                        break
+                if is_source or is_api_document:
+                    with open(path, encoding="utf-8") as stream:
+                        text = stream.read()
+                if is_source:
+                    bytes_read += size
             except (OSError, UnicodeError):
+                if is_source:
+                    read_errors = True
                 continue
-            relative = os.path.relpath(path, root).replace("\\", "/")
-            sources.append((relative, text))
-            if name.endswith(_JS_SUFFIXES):
-                prefixes.update(re.findall(r"\.setGlobalPrefix\(\s*['\"]([^'\"]+)['\"]\s*\)", text))
+            if is_source:
+                sources.append((relative, text))
+                if name.endswith(_JS_SUFFIXES):
+                    prefixes.update(re.findall(r"\.setGlobalPrefix\(\s*['\"]([^'\"]+)['\"]\s*\)", text))
+            if is_api_document and text is not None:
+                document, error = _load_openapi_document(relative, text)
+                named_candidate = bool(re.search(r"(?:openapi|swagger)", os.path.basename(relative), re.I))
+                if document is None:
+                    if named_candidate:
+                        api_documents.append({"file": relative, "valid": False, "reason": error,
+                                              "endpoint_count": 0, "methods": {}})
+                    continue
+                try:
+                    operations = _openapi_operations(document)
+                except Exception as parse_error:
+                    api_documents.append({"file": relative, "valid": False,
+                                          "reason": f"KhÃ´ng trÃ­ch Ä‘Æ°á»£c operation: {type(parse_error).__name__}.",
+                                          "endpoint_count": 0, "methods": {}})
+                    continue
+                methods = {}
+                server_states = set()
+                server_bases = set()
+                local_keys = set()
+                for operation in operations:
+                    key = (operation["method"], operation["path"])
+                    methods[key[0]] = methods.get(key[0], 0) + 1
+                    server_states.add(operation["server_state"])
+                    server_bases.update(operation["server_bases"])
+                    local_keys.add(key)
+                    api_operation_count += 1
+                    entry = api_route_index.get(key)
+                    if entry is None:
+                        entry = {
+                            "framework": "OpenAPI/Swagger", "method": key[0], "path": key[1],
+                            "file": relative, "line": None,
+                            "note": "Route lấy từ tài liệu API; chỉ dùng làm seed khi origin khớp scope.",
+                            "mount_unknown": not bool(operation["server_bases"]),
+                            "auth_required": False, "source_kind": "repository_openapi",
+                            "source_kinds": ["repository_openapi"],
+                            "openapi_files": [], "server_bases": [], "server_states": [],
+                        }
+                        api_route_index[key] = entry
+                        api_routes.append(entry)
+                    if relative not in entry["openapi_files"]:
+                        entry["openapi_files"].append(relative)
+                    for base in operation["server_bases"]:
+                        if base not in entry["server_bases"]:
+                            entry["server_bases"].append(base)
+                    if operation["server_state"] not in entry["server_states"]:
+                        entry["server_states"].append(operation["server_state"])
+                    entry["mount_unknown"] = not bool(entry["server_bases"])
+                api_documents.append({
+                    "file": relative,
+                    "valid": True,
+                    "version": str(document.get("openapi") or f"Swagger {document.get('swagger')}"),
+                    "endpoint_count": len(local_keys),
+                    "operation_count": len(operations),
+                    "methods": methods,
+                    "duplicate_operations": max(0, len(operations) - len(local_keys)),
+                    "server_states": sorted(server_states),
+                    "server_bases": sorted(server_bases),
+                })
         if truncated: break
     prefix = next(iter(prefixes)) if len(prefixes) == 1 else None
     candidates = []
     def add(framework, method, path, file, line, note, mount_unknown=False, auth_required=False):
-        if len(candidates) < max_routes:
+        if max_routes is None or len(candidates) < max_routes:
             candidates.append({"framework": framework, "method": method.upper(), "path": path,
                                "file": file, "line": line, "note": note, "mount_unknown": mount_unknown,
                                "auth_required": auth_required})
@@ -498,16 +743,60 @@ def collect_route_candidates(root, max_files=5000, max_routes=2000, max_bytes=16
     for item in _common_framework_route_entries(sources):
         add(item["framework"], item["method"], item["path"], item["file"], item["line"],
             item["note"], item["mount_unknown"], item["auth_required"])
-    return {"items": candidates, "files_examined": len(sources), "truncated": truncated or len(candidates) >= max_routes,
+    source_routes = {}
+    for item in candidates:
+        source_routes.setdefault((item.get("method"), item.get("path")), item)
+    duplicate_with_source = sum((item["method"], item["path"]) in source_routes for item in api_routes)
+    for item in api_routes:
+        existing = source_routes.get((item["method"], item["path"]))
+        if existing:
+            existing["source_kind"] = "combined"
+            kinds = existing.setdefault("source_kinds", ["source_code"])
+            if "repository_openapi" not in kinds:
+                kinds.append("repository_openapi")
+            existing.setdefault("source_files", [existing.get("file")] if existing.get("file") else [])
+            for source_file in item["openapi_files"]:
+                if source_file not in existing.setdefault("openapi_files", []):
+                    existing["openapi_files"].append(source_file)
+            for base in item["server_bases"]:
+                if base not in existing.setdefault("server_bases", []):
+                    existing["server_bases"].append(base)
+            for state in item["server_states"]:
+                if state not in existing.setdefault("server_states", []):
+                    existing["server_states"].append(state)
+            existing["mount_unknown"] = bool(existing.get("mount_unknown") and not existing["server_bases"])
+        elif max_routes is None or len(candidates) < max_routes:
+            candidates.append(item)
+            source_routes[(item["method"], item["path"])] = item
+        else:
+            truncated = True
+    method_totals = {}
+    for item in api_documents:
+        for method, count in item.get("methods", {}).items():
+            method_totals[method] = method_totals.get(method, 0) + count
+    api_summary = {
+        "documents_found": len(api_documents),
+        "documents_valid": sum(bool(item.get("valid")) for item in api_documents),
+        "documents_rejected": sum(not item.get("valid") for item in api_documents),
+        "operation_count": api_operation_count,
+        "endpoint_count": len(api_routes),
+        "duplicate_operations": max(0, api_operation_count - len(api_routes)),
+        "duplicate_with_source_routes": duplicate_with_source,
+        "methods": method_totals,
+        "documents": api_documents,
+    }
+    return {"items": candidates, "files_examined": len(sources), "api_documents": api_summary,
+            "truncated": truncated or read_errors or bool(walk_errors) or (max_routes is not None and len(candidates) >= max_routes),
             "notice": "Ứng viên ước lượng, không đầy đủ; không thực thi code, không gửi request. Django include/re_path và route động chưa được ghép."}
 
 
 def compare_routes(catalog, discovery):
-    requests = discovery.get("requests") if isinstance(discovery, dict) else None
-    if not isinstance(requests, dict) or requests.get("truncated") or not isinstance(requests.get("items"), list):
+    request_observations = discovery.get("requests") if isinstance(discovery, dict) else None
+    if (not isinstance(request_observations, dict) or request_observations.get("truncated") or
+            not isinstance(request_observations.get("items"), list)):
         return None
     observed = {(str(x.get("method", "")).upper(), urlsplit(x.get("url", "")).path.rstrip("/") or "/")
-                for x in requests["items"] if isinstance(x, dict) and isinstance(x.get("url"), str)}
+                for x in request_observations["items"] if isinstance(x, dict) and isinstance(x.get("url"), str)}
     out = []
     for route in catalog.get("items", []):
         path = route["path"].rstrip("/") or "/"

@@ -221,3 +221,11 @@ def test_runtime_setup_answer_leads_with_copyable_commands_not_generic_prose(tmp
     assert is_runtime_setup_question("Mở web ở link nào sau khi chạy?")
     assert is_runtime_setup_question("URL Target DAST là gì?")
     assert not is_runtime_setup_question("Finding này có ảnh hưởng gì?")
+def test_large_manifest_is_available_to_architecture_and_runtime(tmp_path):
+    package = {"description": "x" * (513 * 1024), "scripts": {"dev": "next dev"},
+               "dependencies": {"next": "15", "react": "19"}}
+    (tmp_path / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    architecture = analyze_web_architecture(tmp_path)
+    readiness = analyze_runtime_readiness(tmp_path, architecture)
+    assert architecture["classification"] == "full_stack_hybrid"
+    assert any(method.get("kind") == "node" for method in readiness["methods"])

@@ -2,18 +2,17 @@
 {% set active = 'notifications' %}
 {% block content %}
 <div class="page-heading">
-  <div><div class="eyebrow">TEAM ACTIVITY</div><h2>Thông báo</h2><p>Các finding được giao cho bạn trong dự án này.</p></div>
+  <div><h2>Thông báo</h2></div>
   {% if notifications %}<form method="POST" action="{{ url_for('read_all_notifications', project_id=project.id) }}"><button class="filter-chip" type="submit">Đánh dấu đã đọc tất cả</button></form>{% endif %}
 </div>
 <section class="panel">
   {% for notification in notifications %}
   <div style="display:flex;align-items:center;gap:14px;padding:15px 17px;border-bottom:1px solid var(--border);{% if not notification.is_read %}background:#f5faff{% endif %}">
-    <div style="width:32px;height:32px;display:grid;place-items:center;border-radius:9px;background:{% if notification.is_read %}#eef2f7{% else %}var(--blue-soft){% endif %};color:var(--blue);font-size:16px">!</div>
-    <div style="min-width:0;flex:1"><b style="font-size:12.5px">{{ notification.message }}</b><div class="sub mono" style="margin-top:4px">{{ notification.created_at|vn_time }}</div></div>
-    {% if notification.finding_id %}<form method="POST" action="{{ url_for('read_notification', project_id=project.id, notification_id=notification.id) }}"><button class="mini-btn">Mở finding</button></form>{% elif not notification.is_read %}<form method="POST" action="{{ url_for('read_notification', project_id=project.id, notification_id=notification.id) }}"><button class="filter-chip">Đã đọc</button></form>{% endif %}
+    <div style="min-width:0;flex:1"><b style="font-size:12.5px">{{ notification.message }}</b><div class="sub mono" style="margin-top:4px">{{ notification.created_at|vn_time }}{% if notification.finding and notification.finding.scan_run and notification.finding.scan_run.project_id == project.id %} · Lượt ghi nhận #{{ notification.finding.scan_run.display_number }}{% endif %}{% if not notification.is_read %} · Chưa đọc{% endif %}</div></div>
+    {% if notification.finding_id %}<form method="POST" action="{{ url_for('read_notification', project_id=notification.project_id, notification_id=notification.id) }}"><button class="mini-btn">Xem phát hiện</button></form>{% elif not notification.is_read %}<form method="POST" action="{{ url_for('read_notification', project_id=notification.project_id, notification_id=notification.id) }}"><button class="filter-chip">Đánh dấu đã đọc</button></form>{% endif %}
   </div>
   {% else %}
-  <div style="padding:30px 18px"><h2 style="margin:0 0 7px;font-size:15px">Chưa có thông báo</h2><div class="sub">Khi Owner giao finding cho bạn, thông báo sẽ xuất hiện tại đây.</div></div>
+  <div style="padding:30px 18px"><h2 style="margin:0 0 7px;font-size:15px">Chưa có thông báo</h2></div>
   {% endfor %}
 </section>
 {% endblock %}

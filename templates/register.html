@@ -23,14 +23,14 @@
     <section class="auth-panel">
       <div class="auth-card">
         <span class="step">BƯỚC 01 / 02</span>
-        <h2>Tạo workspace của bạn</h2>
+        <h2>Tạo tài khoản SentriAI</h2>
         <p class="muted">Chỉ mất một phút. Chúng tôi sẽ gửi mã xác nhận đến email của bạn.</p>
         {% with messages = get_flashed_messages(with_categories=true) %}
           {% for category, message in messages %}<div class="notice {{ category }}">{{ message }}</div>{% endfor %}
         {% endwith %}
         <form method="POST" class="auth-form">
           <label>Họ và tên<input name="name" required minlength="2" autocomplete="name" autofocus></label>
-          <label>Email công việc<input type="email" name="email" required autocomplete="email"></label>
+          <label>Email<input type="email" name="email" required autocomplete="email"></label>
           <label>Mật khẩu <small>12–256 · Aa1!</small>
             <span class="password-field"><input type="password" name="password" required minlength="12" maxlength="256" autocomplete="new-password" title="Gồm chữ hoa, chữ thường, số và ký hiệu đặc biệt" data-password-policy><button type="button" class="password-toggle" data-password-toggle aria-label="Hiện mật khẩu">◉</button></span>
           </label>

@@ -1,0 +1,66 @@
+<details id="dast-evidence-history" class="panel inventory-panel">
+  <summary><strong>Bằng chứng Active tích lũy</strong></summary>
+  {% if active_evidence.groups %}
+  <div class="panel-head"><div class="sub">Gộp riêng theo mốc mã nguồn đã lưu, origin quan sát, cấu hình và phiên xác thực. Các cặp dưới đây chỉ xác nhận có yêu cầu đã gửi.</div></div>
+  {% for group in active_evidence.groups %}
+  <details class="inventory-note" data-scan-table>
+    <summary><b>{{ group.auth }} · {{ group.runs|length }} lượt</b> · {{ group.pair_rows|length }} cặp phương thức–URL có bằng chứng Active</summary>
+    <div>
+      <div>{{ group.urls|length }} URL khám phá · {{ group.http|length }} cặp có mã HTTP{% if group.seconds is not none %} · Thời lượng cộng dồn {{ group.seconds }} giây{% endif %}</div>
+      <div>Phát hiện sau gộp · Passive {{ group.findings.passive }} · Active {{ group.findings.active }}{% if group.findings.mixed %} · Cả hai {{ group.findings.mixed }}{% endif %}{% if group.findings.unknown %} · Chưa rõ nguồn {{ group.findings.unknown }}{% endif %}</div>
+      {% if group.incomplete %}<div>Một số bản ghi khám phá thiếu định danh có thể đối chiếu.</div>{% endif %}
+      {% if group.pair_rows %}
+      <div class="inventory-filters" data-table-controls hidden><input type="search" data-table-search aria-label="Tìm bằng chứng Active" placeholder="Tìm phương thức hoặc URL"></div>
+      <div class="inventory-table-wrap"><table><thead><tr><th>Phương thức</th><th>URL đã lưu</th><th>Ghi nhận đầu tiên</th><th>Ghi nhận lại</th></tr></thead><tbody>
+      {% for item in group.pair_rows %}
+        <tr data-table-row><td>{{ item.method }}</td><td class="endpoint-path">{{ item.url }}</td>
+          <td><a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=item.runs[0].id) }}">#{{ item.runs[0].display_number }}</a></td>
+          <td>{% for run in item.runs[1:] %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id) }}">#{{ run.display_number }}</a>{% if not loop.last %}, {% endif %}{% else %}—{% endfor %}</td></tr>
+      {% endfor %}
+      </tbody></table></div>
+      <div data-table-empty hidden>Không có URL phù hợp.</div>
+      <div data-table-controls hidden><span data-table-count aria-live="polite"></span> <button type="button" data-table-prev>Trước</button> <button type="button" data-table-next>Tiếp</button></div>
+      {% endif %}
+    </div>
+  </details>
+  {% endfor %}
+  {% else %}<p class="sub" style="margin:12px 16px">Chưa có lượt Active ngắn đủ dữ liệu để gộp.</p>{% endif %}
+  {% if active_evidence.separate %}
+  <details class="inventory-note"><summary>{{ active_evidence.separate|length }} lượt thiếu căn cứ để gộp</summary>
+    {% for run in active_evidence.separate %}<div><a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id) }}">Lượt #{{ run.display_number }}</a> · {{ run|dast_auth_label }}</div>{% endfor %}
+  </details>
+  {% endif %}
+</details>
+
+{% if active_evidence.legacy_full %}
+<section id="dast-evidence-reference" class="panel inventory-panel">
+  <div class="panel-head"><h2>Đối chiếu với lượt Active Chuyên sâu đã lưu</h2>
+    <form method="get" class="inventory-filters" action="{{ url_for('dast_inventory', project_id=project.id) }}#dast-evidence-reference">
+      <label>Lượt đối chiếu <select name="reference_run">
+        <option value="">Chọn lượt</option>
+        {% for run in active_evidence.legacy_full %}<option value="{{ run.id }}"{% if active_evidence.reference and active_evidence.reference.id == run.id %} selected{% endif %}>#{{ run.display_number }} · {{ run|dast_auth_label }} · {{ run.created_at|vn_time }}</option>{% endfor %}
+      </select></label>
+      <label>Lượt ngắn từ ngày <input type="date" name="from_date" value="{{ active_evidence.from_date }}"></label>
+      <label>Đến ngày <input type="date" name="to_date" value="{{ active_evidence.to_date }}"></label>
+      <button class="filter-chip" type="submit">Đối chiếu</button>
+    </form>
+  </div>
+  {% set comparison = active_evidence.comparison %}
+  {% if active_evidence.invalid_dates %}
+  <p class="sub">Khoảng ngày chưa hợp lệ.</p>
+  {% elif comparison %}
+  <div class="inventory-table-wrap"><table><thead><tr><th>Tiêu chí</th><th>Active ngắn tích lũy</th><th><a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=comparison.reference.id) }}">Active · {{ dast_preset_label(comparison.reference.dast_scan_preset) }} · #{{ comparison.reference.display_number }}</a></th></tr></thead>
+    <tbody>{% for label, left, right in comparison.summary %}<tr><td>{{ label }}</td>{% for value in [left, right] %}<td>{{ value if value is not none else '—' }}{% if label == 'Tổng thời lượng' and value is not none %} giây{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table></div>
+  <div class="panel-head"><div class="sub">Các lượt ngắn: {% for run in comparison.runs %}<a class="run-link" href="{{ url_for('overview', project_id=project.id, scan_detail=run.id) }}">#{{ run.display_number }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.{% if comparison.incomplete %} Một số URL đã lưu thiếu định danh đối chiếu.{% endif %}</div></div>
+  {% for label, pairs, findings in [('Có ở cả hai', comparison.pairs_both, comparison.finding_diff.both), ('Chỉ ở lượt ngắn', comparison.pairs_short, comparison.finding_diff.short), ('Chỉ ở lượt Chuyên sâu đã chọn', comparison.pairs_reference, comparison.finding_diff.reference)] %}
+  {% if pairs or findings %}<details class="inventory-note"><summary>{{ label }} · {{ pairs|length }} cặp có yêu cầu Active · {{ findings|length }} phát hiện</summary>
+    <ul>{% for method, url in pairs %}<li class="endpoint-path">{{ method }} {{ url }}</li>{% endfor %}</ul>
+    <ul>{% for finding in findings %}<li><a href="{{ url_for('finding_detail', project_id=project.id, finding_id=finding.id) }}">{{ finding.title }}</a></li>{% endfor %}</ul>
+  </details>{% endif %}
+  {% endfor %}
+  {% elif active_evidence.reference %}
+  <p class="sub" style="margin:12px 16px">Chưa có nhóm lượt ngắn đủ căn cứ tương thích với lượt đã chọn.</p>
+  {% endif %}
+</section>
+{% endif %}

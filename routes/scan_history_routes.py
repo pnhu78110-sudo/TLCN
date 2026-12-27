@@ -3,9 +3,43 @@
 from datetime import datetime, timezone
 
 from flask import abort, flash, redirect, url_for
-from flask_login import login_required
+from flask_login import current_user, login_required
+from sqlalchemy import select
 
-from models import Project, ScanRun
+from models import Finding, FindingStatusLog, Notification, PendingCodeChange, Project, ScanRun
+
+
+def _detach_scan_references(db_session, project_id, run_id=None):
+    runs = select(ScanRun.id).where(ScanRun.project_id == project_id)
+    if run_id is not None:
+        runs = runs.where(ScanRun.id == run_id)
+    findings = select(Finding.id).where(Finding.scan_run_id.in_(runs))
+    affected = (db_session.query(Finding).join(ScanRun).join(
+        FindingStatusLog, FindingStatusLog.finding_id == Finding.id,
+    ).filter(
+        ScanRun.project_id == project_id, Finding.status == "fixed",
+        ~Finding.scan_run_id.in_(runs), FindingStatusLog.verification_run_id.in_(runs),
+        FindingStatusLog.new_status == "fixed",
+    ).distinct().all())
+    for finding in affected:
+        latest_fix = (db_session.query(FindingStatusLog)
+                      .filter_by(finding_id=finding.id, new_status="fixed")
+                      .order_by(FindingStatusLog.changed_at.desc(), FindingStatusLog.id.desc()).first())
+        if latest_fix and latest_fix.verification_run_id == run_id:
+            finding.status = "pending_verification"
+            db_session.add(FindingStatusLog(
+                finding_id=finding.id, old_status="fixed", new_status="pending_verification",
+                changed_by=current_user.id, note="Lượt quét dùng để xác minh đã bị xóa.",
+            ))
+    db_session.query(FindingStatusLog).filter(FindingStatusLog.verification_run_id.in_(runs)).update(
+        {FindingStatusLog.verification_run_id: None}, synchronize_session=False,
+    )
+    db_session.query(Notification).filter(Notification.finding_id.in_(findings)).update(
+        {Notification.finding_id: None}, synchronize_session=False,
+    )
+    db_session.query(PendingCodeChange).filter(
+        PendingCodeChange.project_id == project_id, PendingCodeChange.scan_run_id.in_(runs),
+    ).update({PendingCodeChange.scan_run_id: None}, synchronize_session=False)
 
 
 def register_scan_history_routes(
@@ -18,6 +52,13 @@ def register_scan_history_routes(
     write_audit_log,
 ):
     """Register stop, cancel and deletion endpoints for scan history."""
+
+    def release_unstarted_push(db_session, run):
+        if run.scan_scope == "code":
+            db_session.query(PendingCodeChange).filter_by(
+                project_id=run.project_id, scan_run_id=run.id, status="scanning",
+            ).update({PendingCodeChange.status: "failed",
+                      PendingCodeChange.reviewed_at: datetime.now(timezone.utc)}, synchronize_session=False)
 
     @app.route("/project/<int:project_id>/scan-runs/<int:run_id>/stop", methods=["POST"])
     @login_required
@@ -34,6 +75,8 @@ def register_scan_history_routes(
                            ScanRun.error_message: "Đã dừng khi đang chờ; các công cụ chưa chạy."}, synchronize_session=False))
         running = 0 if queued else (db_session.query(ScanRun).filter_by(id=run_id, project_id=project_id, status="running")
                    .update({ScanRun.status: "stopping"}, synchronize_session=False))
+        if queued:
+            release_unstarted_push(db_session, run)
         if queued or running:
             write_audit_log(db_session, "scan.stop_requested", team_id=run.project.team_id,
                             project_id=project_id,
@@ -62,6 +105,8 @@ def register_scan_history_routes(
                            ScanRun.error_message: "Đã hủy khi đang chờ; không có kết quả được lưu."}, synchronize_session=False))
         running = 0 if queued else (db_session.query(ScanRun).filter_by(id=run_id, project_id=project_id, status="running")
                    .update({ScanRun.status: "cancelling"}, synchronize_session=False))
+        if queued:
+            release_unstarted_push(db_session, run)
         if queued or running:
             write_audit_log(db_session, "scan.cancel_requested", team_id=run.project.team_id,
                             project_id=project_id,
@@ -89,6 +134,7 @@ def register_scan_history_routes(
             flash("Không thể xóa lần quét đang chạy. Hãy chờ job hoàn tất hoặc thất bại.", "error")
             return redirect(url_for("overview", project_id=project_id))
         project = run.project
+        _detach_scan_references(db_session, project_id, run_id)
         db_session.delete(run)
         # Inventory is derived crawl guidance, not a second copy of history.
         # Flush first so the reconstruction cannot read the run being deleted.
@@ -117,6 +163,7 @@ def register_scan_history_routes(
         if any(run.status in {"queued", "running", "stopping", "cancelling"} for run in runs):
             flash("Không thể xóa toàn bộ lịch sử khi vẫn còn job đang chạy.", "error")
             return redirect(url_for("overview", project_id=project_id))
+        _detach_scan_references(db_session, project_id)
         for run in runs:
             db_session.delete(run)
         db_session.flush()

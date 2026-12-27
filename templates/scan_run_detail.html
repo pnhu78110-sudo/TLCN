@@ -1,23 +1,52 @@
 {% extends "base.html" %}
 {% set active = 'scan_detail' %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='scan-detail.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='scan-detail.css', v='dast-6') }}">
+{% if run.scan_scope == 'dast' %}
+  {% include "_dast_overview.html" %}
+{% else %}
 <div class="page-heading scan-detail-heading">
   <div>
     <a class="scan-back" href="{{ url_for('overview', project_id=project.id) }}">← Về lịch sử quét</a>
     <div class="eyebrow">CHI TIẾT LẦN QUÉT #{{ run.display_number }}</div>
-    <h2>{% if run.scan_scope == 'code' %}Kết quả Code Scan{% else %}Kết quả DAST · ZAP{% endif %}</h2>
-    <p>{% if run.scan_scope == 'dast' %}{{ run.scan_profile|capitalize }}{% if run.dast_scan_preset %} · {{ run.dast_scan_preset|capitalize }}{% endif %} · {% endif %}{{ run.created_at|vn_time }} · {{ run|scan_duration }} · {{ run.status }}</p>
+    <h2>Kết quả Code Scan</h2>
+    <p>{{ project.name }} · {{ 'Changed Code Scan' if run.scan_mode == 'changed' else 'Full Code Scan' }}</p>
+    <p>{{ run.created_at|vn_time }} · {{ run|scan_duration }} · {{ run.status|scan_status_label }}{% if run|task_note %} · {{ run|task_note }}{% endif %}</p>
   </div>
   {% if run.status in ['completed', 'partial', 'stopped'] %}
   <div style="display:flex;gap:8px;flex-wrap:wrap">
-    {% if run.scan_scope == 'code' %}<a class="filter-chip" href="{{ url_for('project_reports', project_id=project.id, run_id=run.id) }}">Báo cáo lượt này</a>{% endif %}
-    <a class="scan-detail-link" href="{{ url_for('findings_list', project_id=project.id, scope=run.scan_scope, run_id=run.id) }}">Xem bảng finding →</a>
+    <a class="filter-chip" href="{{ url_for('project_reports', project_id=project.id, run_id=run.id) }}">Xuất báo cáo</a>
+    {% if result_tab == 'findings' %}<a class="scan-detail-link" href="{{ url_for('findings_list', project_id=project.id, scope=run.scan_scope, run_id=run.id) }}">Xem danh sách phát hiện →</a>{% endif %}
   </div>
   {% endif %}
 </div>
 <div class="scan-detail-page">
-  {% include "_scan_run_info.html" %}
+  {% set dast = false %}
+  {% macro result_url(section) -%}
+    {{ url_for('overview', project_id=project.id, scan_detail=run.id, result_tab=section, **kwargs) }}
+  {%- endmacro %}
+  <nav class="scan-tabs" aria-label="Kết quả lượt quét">
+    {% for key, name in [('overview','Tổng quan'), ('findings','Finding'), ('technical','Chi tiết kỹ thuật')] %}
+      <a data-result-tab="{{ key }}" href="{{ result_url(key) }}"{% if key == result_tab %} aria-current="page"{% endif %}>{{ name }}</a>
+    {% endfor %}
+  </nav>
+  {% if result_tab == 'overview' %}
+    {% include "_scan_result_overview.html" %}
+  {% elif result_tab == 'findings' %}
+    {% include "_scan_result_findings.html" %}
+  {% else %}
+    <nav class="scan-tech-nav" aria-label="Các mục kỹ thuật">
+        {% for key, name in [('scope', 'Phạm vi và công cụ'), ('files','Tệp theo công cụ'), ('routes','Route và tài liệu API')] %}
+          {% if key != 'routes' or run.scan_mode != 'changed' %}
+          <a class="filter-chip" href="{{ result_url('technical', code_section=key) }}"{% if key == code_section %} aria-current="page"{% endif %}>{{ name }}</a>
+          {% endif %}
+        {% endfor %}
+    </nav>
+    {% if code_section %}
+      {% include "_scan_run_info.html" %}
+    {% endif %}
+  {% endif %}
 </div>
+{% endif %}
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='scan-detail.js') }}" defer></script>{% endblock %}
